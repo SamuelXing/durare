@@ -105,6 +105,7 @@ erDiagram
         TEXT    topic
         TEXT    message
         BOOLEAN consumed
+        INTEGER consumed_by_function_id
         BIGINT  created_at_epoch_ms
         TEXT    serialization
     }
@@ -330,9 +331,12 @@ Most of them are for those SDKs' benefit and change nothing durare does:
 - Three indexes are rebuilt with `application_name` included (115 to 120): the
   in-flight index, the partition dequeue index and the step-completion index.
   Their key columns are unchanged.
-- `notifications.consumed_by_function_id` (121), `workflow_status.creator_xid`
-  (123) and `workflow_status.suspend_key` (126) are columns the reference SDKs
-  write. durare does not write them; it reads `suspend_key` when it sends.
+- `notifications.consumed_by_function_id` (121) is the step whose `recv` took
+  a message. The reference SDKs' rewind deletes the messages the discarded
+  steps consumed by it, so durare stamps it on every message it consumes.
+- `workflow_status.creator_xid` (123) and `workflow_status.suspend_key` (126)
+  are columns the reference SDKs write. durare does not write them; it reads
+  `suspend_key` when it sends.
 - `enqueue_workflow()` (113) stores the input in `workflow_input`, and
   `send_message()` (130) also wakes a `SUSPENDED` receiver.
 - A few versions do no work. 122 builds an index that 129 drops, so durare
