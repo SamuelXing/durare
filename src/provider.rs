@@ -2008,6 +2008,10 @@ pub trait StateProvider: Send + Sync {
     /// message. Returns the message, or `None` when the mailbox is empty
     /// (nothing is recorded in that case).
     ///
+    /// A provider over the shared schema also stamps `seq` on the message as
+    /// `consumed_by_function_id`: another DBOS SDK rewinding this workflow
+    /// deletes the messages its discarded steps consumed by that column.
+    ///
     /// An outcome already recorded at `(workflow_id, seq)` wins: another
     /// execution of this workflow took delivery at this position, or an
     /// earlier attempt committed. Nothing further is consumed and that output
