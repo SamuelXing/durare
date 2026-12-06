@@ -80,6 +80,8 @@ pub struct SqliteProvider {
     serializer: Serializer,
     /// This instance's identity; binds system data sources to it.
     identity: crate::provider::ProviderIdentity,
+    /// Whether `init` verifies the schema instead of creating and migrating it.
+    skip_migrations: bool,
 }
 
 impl SqliteProvider {
@@ -179,6 +181,7 @@ impl SqliteProvider {
             pool,
             serializer: Serializer::default(),
             identity: crate::provider::ProviderIdentity::new(),
+            skip_migrations: false,
         }
     }
 
@@ -264,6 +267,18 @@ impl SqliteProvider {
     /// Choose the format new values are encoded with (see [`crate::Serializer`]).
     pub fn with_serializer(mut self, serializer: Serializer) -> Self {
         self.serializer = serializer;
+        self
+    }
+
+    /// Verify the system schema on `init` instead of creating and migrating
+    /// it. `init` then changes nothing: it reads the recorded schema version
+    /// and fails if the schema is missing or older than this binary needs. See
+    /// `PostgresProvider::skip_migrations`.
+    ///
+    /// [`connect`](Self::connect) still creates a missing database file, which
+    /// then fails this check as an unmigrated one.
+    pub fn skip_migrations(mut self) -> Self {
+        self.skip_migrations = true;
         self
     }
 }
@@ -837,6 +852,9 @@ impl StateProvider for SqliteProvider {
     }
 
     async fn init(&self) -> Result<()> {
+        if self.skip_migrations {
+            return self.ping().await.map_err(crate::migrate::not_migrating);
+        }
         let latest = crate::migrate::latest(&MIGRATOR);
         // The common case, a database already at this version, costs one read.
         let mut conn = self.pool.acquire().await?;

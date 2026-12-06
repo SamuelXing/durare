@@ -1631,7 +1631,8 @@ pub enum ChildInsert {
 /// ambiguous failures against the stored step before deciding how to proceed.
 #[async_trait]
 pub trait StateProvider: Send + Sync {
-    /// Create tables / indexes if they do not yet exist.
+    /// Bring the backend up: create and migrate its schema, or only verify it
+    /// for a provider configured not to migrate.
     async fn init(&self) -> Result<()>;
 
     /// Probe the backend for a readiness check: is it reachable, and is its

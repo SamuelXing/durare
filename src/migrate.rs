@@ -86,6 +86,19 @@ pub(crate) fn check_current(recorded: Option<i64>, latest: i64) -> Result<()> {
     }
 }
 
+/// What a failed [`check_current`] means for a provider told not to migrate:
+/// the same refusal, with the way out.
+pub(crate) fn not_migrating(e: Error) -> Error {
+    Error::app_source(
+        format!(
+            "{e}. This provider is configured with `skip_migrations`, so it will not migrate \
+             the schema: migrate it out of band (`init` on a provider without \
+             `skip_migrations`, from a role that owns the schema) or drop the option"
+        ),
+        e,
+    )
+}
+
 /// The advisory-lock key migrations of `schema` serialize on: one fixed
 /// namespace, folded with a stable hash of the schema so two schemas in one
 /// database migrate independently. Stable across builds, which `DefaultHasher`
