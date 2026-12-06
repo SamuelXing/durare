@@ -308,15 +308,18 @@ struct SystemTables {
     sqlx_migrations: String,
 }
 
+/// `table` as a query names it under `schema`; bare when the schema is empty.
+fn qualified(schema: &str, table: &str) -> String {
+    if schema.is_empty() {
+        table.to_string()
+    } else {
+        format!("{schema}.{table}")
+    }
+}
+
 impl SystemTables {
     fn new(schema: &str) -> Self {
-        let name = |table: &str| {
-            if schema.is_empty() {
-                table.to_string()
-            } else {
-                format!("{schema}.{table}")
-            }
-        };
+        let name = |table: &str| qualified(schema, table);
         Self {
             workflow_status: name("workflow_status"),
             operation_outputs: name("operation_outputs"),
@@ -425,6 +428,18 @@ pub(crate) fn step_inserted(workflow_id: &str, won: Option<bool>) -> Result<bool
     won.ok_or_else(|| Error::nonexistent_workflow(workflow_id))
 }
 
+/// `timeout` as Postgres can hold it: whole milliseconds in an `int`, where
+/// zero means no limit, so a shorter one is kept from becoming none.
+fn whole_millis(timeout: Duration) -> Duration {
+    if timeout.is_zero() {
+        return timeout;
+    }
+    timeout.clamp(
+        Duration::from_millis(1),
+        Duration::from_millis(i32::MAX as u64),
+    )
+}
+
 /// Opens a transaction whose second statement must see what committed while
 /// the first waited on a row: the delete of runs (see
 /// [`delete_dependents`](PostgresProvider::delete_dependents)) and the send
@@ -432,27 +447,23 @@ pub(crate) fn step_inserted(workflow_id: &str, won: Option<bool>) -> Result<bool
 /// A server defaulting to a stricter level would not give it that.
 const READ_COMMITTED_BEGIN: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
 
+/// The migrations that hold `LISTEN`/`NOTIFY` DDL, each with the text that DDL
+/// starts at and runs to the end from: the triggers of 1, the two trigger
+/// functions 20 alters. 39 is nothing else.
+const LISTEN_NOTIFY_DDL: [(i64, Option<&str>); 3] = [
+    (1, Some("-- LISTEN/NOTIFY triggers")),
+    (20, Some("ALTER FUNCTION notifications_function()")),
+    (39, None),
+];
+/// The default for [`PostgresProvider::observability_query_timeout`], the one
+/// the Python SDK uses.
+const OBSERVABILITY_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 /// The default for [`PostgresProvider::migration_lock_timeout`].
 const MIGRATION_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 /// How many times a migration rolled back by a lock timeout or a deadlock is
 /// attempted, and the pause between attempts.
 const MIGRATION_ATTEMPTS: u32 = 5;
 const MIGRATION_RETRY_PAUSE: Duration = Duration::from_secs(1);
-/// The tables migrations change, in the order writers take them: locked
-/// together before the first migration runs.
-const MIGRATED_TABLES: [&str; 11] = [
-    "workflow_status",
-    "operation_outputs",
-    "workflow_input",
-    "workflow_output",
-    "notifications",
-    "workflow_events",
-    "workflow_events_history",
-    "streams",
-    "workflow_schedules",
-    "application_versions",
-    "queues",
-];
 
 /// Postgres-backed [`StateProvider`], built on sqlx and the canonical DBOS
 /// schema (`workflow_status` / `operation_outputs`).
@@ -486,6 +497,12 @@ pub struct PostgresProvider {
     /// How long a migration waits for a table lock before the attempt is
     /// abandoned; zero waits without bound.
     migration_lock_timeout: Duration,
+    /// How long a caller-facing listing may run; zero runs without bound.
+    observability_query_timeout: Duration,
+    /// Whether this provider creates the notification trigger and listens.
+    listen_notify: bool,
+    /// Whether the listener holds a connection that is listening right now.
+    listening: Arc<AtomicBool>,
 }
 
 impl PostgresProvider {
@@ -668,6 +685,9 @@ impl PostgresProvider {
             tables: SystemTables::new(""),
             skip_migrations: false,
             migration_lock_timeout: MIGRATION_LOCK_TIMEOUT,
+            observability_query_timeout: OBSERVABILITY_QUERY_TIMEOUT,
+            listen_notify: true,
+            listening: Arc::default(),
         }
     }
 
@@ -745,17 +765,126 @@ impl PostgresProvider {
     /// index builds take. The wait for another durare process that is itself
     /// migrating is not bounded by this.
     pub fn migration_lock_timeout(mut self, timeout: Duration) -> Self {
-        // Postgres counts whole milliseconds in an `int`, and reads zero as
-        // no limit: keep a short timeout from becoming none.
-        self.migration_lock_timeout = if timeout.is_zero() {
-            timeout
-        } else {
-            timeout.clamp(
-                Duration::from_millis(1),
-                Duration::from_millis(i32::MAX as u64),
-            )
-        };
+        self.migration_lock_timeout = whole_millis(timeout);
         self
+    }
+
+    /// Whether this provider uses `LISTEN`/`NOTIFY`. On by default; turn it off
+    /// for a database or a pooler that does not support it.
+    ///
+    /// Off, the provider holds no listening connection and sends no
+    /// notifications: waits for a message or an event poll the database
+    /// instead. A schema it creates gets no notification trigger, and it leaves
+    /// one a peer created in place. The setting takes part in the migrations,
+    /// so choose it before the database is first created and give every
+    /// process the same one: a listening process on a schema without the
+    /// trigger waits five seconds for a message, not 25 milliseconds.
+    pub fn listen_notify(mut self, enabled: bool) -> Self {
+        self.listen_notify = enabled;
+        self
+    }
+
+    /// Start listening for notifications, so waits on this provider are woken
+    /// as the row they wait for is written. `init` does this; call it on a
+    /// provider that is never initialised, such as one behind a
+    /// [`Client`](crate::Client), to have the client's `get_event` woken
+    /// instead of polling. Holds one pooled connection for the provider's
+    /// lifetime. Does nothing a second time, or with
+    /// [`listen_notify`](Self::listen_notify) off. Must be called from within
+    /// a Tokio runtime.
+    ///
+    /// Only worth doing against a database whose writers notify. A wait that
+    /// believes it will be woken re-checks every five seconds, not every 25
+    /// milliseconds, so against a schema created without the notification
+    /// trigger, or writers running with `listen_notify` off, it is slower than
+    /// polling.
+    pub fn listen(&self) {
+        // `Relaxed` suffices: this is purely a spawn-once guard. The tasks'
+        // inputs are moved in via `spawn`, which carries its own
+        // happens-before, so the flag publishes no other memory.
+        if !self.listen_notify || self.listener_started.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        tokio::spawn(run_listener(
+            self.pool.clone(),
+            self.notify_hub.clone(),
+            self.listener_token.clone(),
+            self.listening.clone(),
+        ));
+        self.notifier.enable();
+        tokio::spawn(
+            Arc::clone(&self.notifier).run(self.pool.clone(), self.listener_token.clone()),
+        );
+    }
+
+    /// The text of `migration` as this provider applies it, or `None` to
+    /// record it without running it. With `listen_notify` off, the migrations
+    /// that end in trigger DDL stop before it and 39, which is nothing else, is
+    /// skipped, as the Python SDK does.
+    fn migration_sql<'m>(&self, migration: &'m sqlx::migrate::Migration) -> Option<&'m str> {
+        let sql: &str = &migration.sql;
+        if self.listen_notify {
+            return Some(sql);
+        }
+        match LISTEN_NOTIFY_DDL
+            .iter()
+            .find(|(version, _)| *version == migration.version)
+        {
+            Some((_, Some(marker))) => Some(sql.split_once(marker).map_or(sql, |(kept, _)| kept)),
+            Some((_, None)) => None,
+            None => Some(sql),
+        }
+    }
+
+    /// How long a listing made through the engine or a client may run before
+    /// the database cancels it with [`Error::QueryTimeout`]. Defaults to 30
+    /// seconds; `Duration::ZERO` runs without bound.
+    ///
+    /// It covers the read-only calls that can scan a large history: workflow
+    /// listings other than by id, a workflow's steps and events, and the
+    /// aggregates, including the ones behind the engine's metrics. The limit
+    /// counts time spent waiting for a lock as well as running. Writes are
+    /// never capped, and neither are the same queries when the engine makes
+    /// them for its own work.
+    pub fn observability_query_timeout(mut self, timeout: Duration) -> Self {
+        self.observability_query_timeout = whole_millis(timeout);
+        self
+    }
+
+    /// Run a read-only query, under the observability timeout when it is made
+    /// on a caller's behalf (see [`crate::provider::observing`]) and `capped`.
+    /// The limit is `SET LOCAL` in the query's own transaction: a session-level
+    /// setting would ride the pooled connection into unrelated queries, or
+    /// leak through a transaction-pooling proxy.
+    async fn read<T>(
+        &self,
+        capped: bool,
+        query: impl AsyncFnOnce(&mut sqlx::PgConnection) -> sqlx::Result<T>,
+    ) -> Result<T> {
+        let timeout = self.observability_query_timeout;
+        if !capped || timeout.is_zero() || !crate::provider::is_observing() {
+            let mut conn = self.pool.acquire().await?;
+            return Ok(query(&mut conn).await?);
+        }
+        // The limit rides the statement that opens the transaction: one
+        // round trip for both.
+        let begin = format!(
+            "BEGIN; SET LOCAL statement_timeout = {}",
+            timeout.as_millis()
+        );
+        let mut tx = self.pool.begin_with(begin).await?;
+        let asked = std::time::Instant::now();
+        match query(&mut tx).await {
+            // query_canceled is how the statement timeout ends a query, and
+            // how an operator's cancel does: only one that ran or waited the
+            // limit out is the timeout.
+            Err(sqlx::Error::Database(db))
+                if db.code().as_deref() == Some("57014") && asked.elapsed() >= timeout =>
+            {
+                Err(Error::QueryTimeout(timeout))
+            }
+            read => Ok(read?),
+        }
     }
 
     /// Warn if the database still holds workflows whose `application_version` is
@@ -939,7 +1068,7 @@ impl PostgresProvider {
                 "SELECT t FROM unnest($1::text[]) WITH ORDINALITY AS u(t, n)
                  WHERE to_regclass(t) IS NOT NULL ORDER BY n",
             )
-            .bind(&MIGRATED_TABLES[..])
+            .bind(&crate::migrate::SYSTEM_TABLES[..])
             .fetch_all(&mut *tx)
             .await?;
             if !existing.is_empty() {
@@ -957,7 +1086,9 @@ impl PostgresProvider {
                     migration.version
                 )));
             }
-            (&mut *tx).execute(&*migration.sql).await?;
+            if let Some(sql) = self.migration_sql(migration) {
+                (&mut *tx).execute(sql).await?;
+            }
             tracing::info!(
                 version = migration.version,
                 "applied system schema migration"
@@ -1130,9 +1261,16 @@ const LISTENER_BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// and event channels, and wake the matching waiters as notifications arrive.
 /// Reconnects on failure (waking all waiters to re-poll, in case one was missed),
 /// and exits when `token` is cancelled (provider dropped).
-async fn run_listener(pool: PgPool, hub: Arc<NotifyHub>, token: CancellationToken) {
+async fn run_listener(
+    pool: PgPool,
+    hub: Arc<NotifyHub>,
+    token: CancellationToken,
+    listening: Arc<AtomicBool>,
+) {
     let mut backoff = LISTENER_BACKOFF_MIN;
     loop {
+        // Not listening until the connection below is: waits poll meanwhile.
+        listening.store(false, Ordering::Relaxed);
         if token.is_cancelled() {
             return;
         }
@@ -1160,6 +1298,7 @@ async fn run_listener(pool: PgPool, hub: Arc<NotifyHub>, token: CancellationToke
         }
         // Freshly (re)connected: a notification may have been missed while
         // disconnected, so nudge every waiter to re-check the database.
+        listening.store(true, Ordering::Relaxed);
         hub.signal_all();
 
         loop {
@@ -1795,6 +1934,18 @@ impl StateProvider for PostgresProvider {
         crate::migrate::check_current(recorded, crate::migrate::latest(&MIGRATOR))
     }
 
+    async fn reset(&self) -> Result<()> {
+        // One statement list is one implicit transaction and one round trip.
+        // The runs go first and take their dependents with them; small tables
+        // are the case this serves, where DELETE beats TRUNCATE.
+        let deletes: String = crate::migrate::SYSTEM_TABLES
+            .iter()
+            .map(|table| format!("DELETE FROM {};", qualified(&self.schema, table)))
+            .collect();
+        sqlx::raw_sql(&deletes).execute(&self.pool).await?;
+        Ok(())
+    }
+
     async fn init(&self) -> Result<()> {
         if self.skip_migrations {
             self.ping().await.map_err(crate::migrate::not_migrating)?;
@@ -1805,27 +1956,16 @@ impl StateProvider for PostgresProvider {
             self.run_migrations().await?;
         }
         self.warn_on_legacy_empty_app_version().await;
-        // Start the LISTEN/NOTIFY listener once (it powers watch_change). Spawned
-        // here so it only runs for a provider that has been brought up; cancelled
-        // when the provider is dropped. `Relaxed` suffices: this is purely a
-        // spawn-once guard — the task's inputs are moved in via `spawn` (which
-        // carries its own happens-before), so the flag publishes no other memory.
-        if !self.listener_started.swap(true, Ordering::Relaxed) {
-            tokio::spawn(run_listener(
-                self.pool.clone(),
-                self.notify_hub.clone(),
-                self.listener_token.clone(),
-            ));
-            self.notifier.enable();
-            tokio::spawn(
-                Arc::clone(&self.notifier).run(self.pool.clone(), self.listener_token.clone()),
-            );
-        }
+        // The listener powers `watch_change`; it runs only for a provider that
+        // has been brought up, and is cancelled when the provider is dropped.
+        self.listen();
         Ok(())
     }
 
     fn supports_listen_notify(&self) -> bool {
-        true
+        // Only a connected listener wakes anything: without one the caller
+        // must poll at the short interval.
+        self.listening.load(Ordering::Relaxed)
     }
 
     fn serializer(&self) -> serialize::Serializer {
@@ -2692,7 +2832,11 @@ impl StateProvider for PostgresProvider {
         if let Some(off) = filter.offset {
             qb.push(" OFFSET ").push_bind(off);
         }
-        let rows = qb.build().fetch_all(&self.pool).await?;
+        // A listing by id is bounded by the primary key.
+        let capped = filter.workflow_ids.is_empty();
+        let rows = self
+            .read(capped, async |conn| qb.build().fetch_all(conn).await)
+            .await?;
         Ok(rows
             .iter()
             .map(|r| row_to_status(&self.serializer, r))
@@ -2740,7 +2884,9 @@ impl StateProvider for PostgresProvider {
             qb.push(" LIMIT ").push_bind(lim);
         }
 
-        let rows = qb.build().fetch_all(&self.pool).await?;
+        let rows = self
+            .read(true, async |conn| qb.build().fetch_all(conn).await)
+            .await?;
         Ok(rows
             .iter()
             .map(|r| row_to_aggregate(r, &cols, bucket.is_some()))
@@ -2794,7 +2940,9 @@ impl StateProvider for PostgresProvider {
             qb.push(" LIMIT ").push_bind(lim);
         }
 
-        let rows = qb.build().fetch_all(&self.pool).await?;
+        let rows = self
+            .read(true, async |conn| qb.build().fetch_all(conn).await)
+            .await?;
         Ok(rows
             .iter()
             .map(|r| {
@@ -3425,7 +3573,7 @@ impl StateProvider for PostgresProvider {
         workflow_id: &str,
         options: StepListOptions,
     ) -> Result<Vec<StepInfo>> {
-        let rows = sqlx::query(&format!(
+        let sql = format!(
             "SELECT function_id, function_name, {output}, error, child_workflow_id,
                     started_at_epoch_ms, completed_at_epoch_ms, serialization
              FROM {operation_outputs}
@@ -3437,12 +3585,17 @@ impl StateProvider for PostgresProvider {
                 "NULL::TEXT AS output"
             },
             operation_outputs = self.tables.operation_outputs
-        ))
-        .bind(workflow_id)
-        .bind(options.limit.filter(|n| *n >= 0))
-        .bind(options.offset.unwrap_or(0).max(0))
-        .fetch_all(&self.pool)
-        .await?;
+        );
+        let rows = self
+            .read(true, async |conn| {
+                sqlx::query(&sql)
+                    .bind(workflow_id)
+                    .bind(options.limit.filter(|n| *n >= 0))
+                    .bind(options.offset.unwrap_or(0).max(0))
+                    .fetch_all(conn)
+                    .await
+            })
+            .await?;
         rows.iter()
             .map(|r| row_to_step(&self.serializer, r))
             .collect()
@@ -3543,14 +3696,16 @@ impl StateProvider for PostgresProvider {
     }
 
     async fn list_workflow_events(&self, workflow_id: &str) -> Result<Vec<(String, Value)>> {
-        let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(&format!(
+        let sql = format!(
             "SELECT key, value, serialization FROM {workflow_events}
              WHERE workflow_uuid = $1 ORDER BY key ASC",
             workflow_events = self.tables.workflow_events
-        ))
-        .bind(workflow_id)
-        .fetch_all(&self.pool)
-        .await?;
+        );
+        let rows: Vec<(String, String, Option<String>)> = self
+            .read(true, async |conn| {
+                sqlx::query_as(&sql).bind(workflow_id).fetch_all(conn).await
+            })
+            .await?;
         rows.into_iter()
             .map(|(key, value, fmt)| {
                 Ok((
@@ -4585,6 +4740,21 @@ mod notify_hub_tests {
 
 #[cfg(test)]
 mod migration_set_tests {
+    /// A marker that no longer matches would quietly apply the trigger DDL.
+    #[test]
+    fn listen_notify_ddl_is_found() {
+        for (version, marker) in super::LISTEN_NOTIFY_DDL {
+            let migration = super::MIGRATOR
+                .iter()
+                .find(|m| m.version == version)
+                .expect("embedded");
+            let Some(marker) = marker else { continue };
+            let (kept, tail) = migration.sql.split_once(marker).expect("marker");
+            assert!(!kept.contains("notifications_function"), "{version}");
+            assert!(tail.contains("_function()"), "{version}");
+        }
+    }
+
     #[test]
     fn embedded_migrations_are_well_formed() {
         crate::migrate::check_embedded(&super::MIGRATOR);

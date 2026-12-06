@@ -2596,8 +2596,14 @@ async fn pg_recv_wakes_via_listen_notify() -> Result<()> {
     let id = format!("wf-recv-{tag}");
 
     let provider = Arc::new(PostgresProvider::connect(&url).await?);
+    let mut engine = DurableEngine::new(provider.clone()).await?;
+    for _ in 0..500 {
+        if provider.supports_listen_notify() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert!(provider.supports_listen_notify());
-    let mut engine = DurableEngine::new(provider).await?;
     engine.register("waiter", |ctx: DurableContext, _: ()| async move {
         let msg: Option<String> = ctx.recv("topic", Duration::from_secs(10)).await?;
         Ok::<_, Error>(msg.unwrap_or_default())
@@ -2676,8 +2682,14 @@ async fn pg_change_watch_keeps_a_signal_delivered_before_the_wait() -> Result<()
     let id = format!("wf-watch-{}", uuid::Uuid::new_v4());
 
     let provider = Arc::new(PostgresProvider::connect(&url).await?);
-    assert!(provider.supports_listen_notify());
     let mut engine = DurableEngine::new(provider.clone()).await?;
+    for _ in 0..500 {
+        if provider.supports_listen_notify() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(provider.supports_listen_notify());
     engine.register("sink", |_ctx: DurableContext, _: ()| async move {
         Ok::<_, Error>(())
     });

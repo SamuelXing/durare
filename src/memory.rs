@@ -94,6 +94,11 @@ impl StateProvider for InMemoryProvider {
         Ok(())
     }
 
+    async fn reset(&self) -> Result<()> {
+        *self.inner.lock().await = Inner::default();
+        Ok(())
+    }
+
     async fn insert_workflow_status(
         &self,
         status: WorkflowStatus,

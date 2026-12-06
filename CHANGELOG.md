@@ -8,6 +8,32 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `PostgresProvider::listen_notify(false)` runs a provider without
+  `LISTEN`/`NOTIFY`, for a database or pooler that does not support it. The
+  provider holds no listening connection, sends no notifications and polls
+  instead; a schema it creates gets no notification trigger. The setting takes
+  part in the migrations, as it does in the Python and TypeScript SDKs: choose
+  it before the database is first created and give every process the same
+  one. A listening process on a schema without the trigger waits five seconds
+  for a message, not 25 milliseconds (#186).
+- `PostgresProvider::listen` starts the notification listener on a provider
+  that is never initialised. `Client::get_event` and
+  `DurableEngine::get_event` now wait on the provider's change signal, so on a
+  provider that listens they are woken when the event is set instead of
+  polling every 25 ms. A client's provider does not listen unless told to, so
+  a client still polls by default (#194).
+- `DurableEngine::reset_system_database` and `StateProvider::reset` delete
+  every row of the system tables this version knows and keep the schema, for
+  clearing state between tests. The engine refuses once it is launched or
+  while it has workflows in flight; the provider method is unguarded (#195).
+- `PostgresProvider::observability_query_timeout`, 30 seconds by default, and
+  `Error::QueryTimeout`. Workflow listings other than by id, a workflow's
+  steps and events, the aggregates and the engine's metrics are cancelled by
+  the database when they run, or wait for a lock, past it, so a scan over a
+  large history cannot hold a pooled connection indefinitely. It applies to
+  calls made through the engine and `Client`; every write, and the same
+  queries made by the engine for recovery, retention and replay verification,
+  are not capped. SQLite has no statement timeout and is unchanged (#207).
 - `PostgresProvider::skip_migrations` and `SqliteProvider::skip_migrations`:
   `init` verifies the system schema instead of creating and migrating it, for
   application processes whose database role may not change the schema. It
@@ -134,6 +160,16 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Listings made through the engine or `Client` on Postgres now fail with
+  `Error::QueryTimeout` after 30 seconds instead of running to the end. Raise
+  or disable the limit with `PostgresProvider::observability_query_timeout`
+  (#207).
+- `PostgresProvider::supports_listen_notify` is true only while the
+  provider's listener holds a connection that is listening, which `init`
+  starts. It used to be true always, so waits on a provider that had not been
+  initialised, or whose listener had lost its connection, re-checked every
+  five seconds with nothing to wake them. They now poll every 25 ms until the
+  listener is connected (#194).
 - A Postgres migration no longer waits without bound for a table an open
   transaction holds, with every later query on that table queued behind it. It
   now takes all its table locks before the first migration runs and waits five

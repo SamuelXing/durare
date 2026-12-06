@@ -61,6 +61,9 @@ pub enum ErrorCode {
     Application,
     /// An existing workflow ID or deduplication key names a different workflow target.
     WorkflowTargetConflict,
+    /// The database cancelled a read-only listing that ran past its statement
+    /// timeout.
+    QueryTimeout,
 }
 
 /// The crate-wide error type.
@@ -172,6 +175,12 @@ pub enum Error {
     /// elapsed before completion.
     #[error("operation timed out")]
     Timeout,
+
+    /// The database cancelled a listing, step, event or aggregate query that
+    /// ran longer than the provider's observability query timeout. Nothing was
+    /// changed; narrow the filter and ask again.
+    #[error("query cancelled after exceeding its {0:?} statement timeout")]
+    QueryTimeout(std::time::Duration),
 
     /// A replay found a different operation recorded at this step position:
     /// the workflow is now executing `expected` where `recorded` ran on the
@@ -421,6 +430,7 @@ impl Error {
             Error::MaxRecoveryAttemptsExceeded(_) => ErrorCode::MaxRecoveryAttemptsExceeded,
             Error::ConflictingRegistration(_) => ErrorCode::ConflictingRegistration,
             Error::Timeout => ErrorCode::Timeout,
+            Error::QueryTimeout(_) => ErrorCode::QueryTimeout,
             Error::UnexpectedStep { .. } => ErrorCode::UnexpectedStep,
             Error::NestedDurableCall { .. } | Error::DurableCallCrossedBody { .. } => {
                 ErrorCode::NestedDurableCall

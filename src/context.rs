@@ -3174,17 +3174,48 @@ impl DurableContext {
         Error::app(msg)
     }
 
-    /// How long a blocked `recv`/`get_event` waits before re-checking the
-    /// database. On a backend with push wake-ups (Postgres `LISTEN`/`NOTIFY`)
-    /// this is just a long backstop — the [`StateProvider::watch_change`] taken
-    /// before each check resolves as soon as the awaited row is written — so we
-    /// poll rarely; otherwise it is the short polling interval.
     fn wait_interval(&self) -> Duration {
-        if self.provider.supports_listen_notify() {
-            LISTEN_NOTIFY_BACKSTOP
-        } else {
-            NOTIFICATION_POLL_INTERVAL
+        wait_interval(self.provider.as_ref())
+    }
+}
+
+/// How long a blocked `recv`/`get_event` waits before re-checking the
+/// database. On a backend with push wake-ups (Postgres `LISTEN`/`NOTIFY`)
+/// this is just a long backstop: the [`StateProvider::watch_change`] taken
+/// before each check resolves as soon as the awaited row is written, so we
+/// poll rarely. Otherwise it is the short polling interval.
+pub(crate) fn wait_interval(provider: &dyn StateProvider) -> Duration {
+    if provider.supports_listen_notify() {
+        LISTEN_NOTIFY_BACKSTOP
+    } else {
+        NOTIFICATION_POLL_INTERVAL
+    }
+}
+
+/// Wait up to `timeout` for event `key` of `workflow_id` outside any workflow:
+/// nothing is checkpointed. Woken by the provider when it pushes change
+/// signals, and polling otherwise.
+pub(crate) async fn wait_for_event(
+    provider: &dyn StateProvider,
+    workflow_id: &str,
+    key: &str,
+    timeout: Duration,
+) -> Result<Option<Value>> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        // Watch before checking, so an event set between the check and the
+        // wait wakes the wait.
+        let changed = provider.watch_change(ChangeWait::Event { workflow_id, key });
+        if let Some(value) = provider.get_event_value(workflow_id, key).await? {
+            return Ok(Some(value));
         }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Ok(None);
+        }
+        // Read each time round: a listener that lost its connection polls.
+        let interval = wait_interval(provider);
+        let _ = tokio::time::timeout((deadline - now).min(interval), changed).await;
     }
 }
 
