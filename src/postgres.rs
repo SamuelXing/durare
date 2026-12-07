@@ -2435,7 +2435,7 @@ impl StateProvider for PostgresProvider {
                  ORDER BY created_at_epoch_ms ASC
                  LIMIT 1
              )
-             UPDATE {notifications} SET consumed = TRUE
+             UPDATE {notifications} SET consumed = TRUE, consumed_by_function_id = $3
              WHERE message_uuid = (SELECT message_uuid FROM oldest_entry)
                AND consumed = FALSE
              RETURNING message, serialization",
@@ -2443,6 +2443,7 @@ impl StateProvider for PostgresProvider {
         ))
         .bind(workflow_id)
         .bind(topic)
+        .bind(seq)
         .fetch_optional(&mut *tx)
         .await?;
 

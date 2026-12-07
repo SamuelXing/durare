@@ -9,10 +9,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 - Migrations 110 to 130, which bring the system schema level with the Go SDK's.
-  This is schema only: new columns durare does not write yet
-  (`operation_outputs.retention_timestamp`,
-  `notifications.consumed_by_function_id`, `workflow_status.creator_xid` and
-  `suspend_key`), three indexes rebuilt with `application_name` included, the
+  This is schema only: new columns durare does not write
+  (`operation_outputs.retention_timestamp`, `workflow_status.creator_xid` and
+  `suspend_key`) or writes since the fix below
+  (`notifications.consumed_by_function_id`), three indexes rebuilt with `application_name` included, the
   `enqueue_workflow()` and `send_message()` SQL functions as the reference
   SDKs now define them, and the foreign key from `operation_outputs` to
   `workflow_status` dropped, which durare stopped depending on in #273 and
@@ -208,6 +208,14 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   to `watch_change` under its timeout and will be removed in a later release.
 
 ### Fixed
+
+- A message consumed by `recv` records the step that took it, in
+  `notifications.consumed_by_function_id`, as the reference SDKs do since
+  shared migration 121. Their rewind deletes the messages the discarded steps
+  consumed by that column. A message durare had consumed carried none, so a
+  peer rewinding that run left the row behind, marked consumed by a step that
+  no longer existed. Messages consumed before this change keep an empty stamp
+  (#280).
 
 - A send wakes a receiver another DBOS SDK parked. With suspend mode on, the
   reference SDKs park a waiting `recv` in the database as `SUSPENDED` and rely

@@ -1617,10 +1617,10 @@ impl StateProvider for SqliteProvider {
         }
 
         let claimed: Option<(String, Option<String>)> = sqlx::query_as(
-            "UPDATE notifications SET consumed = TRUE
+            "UPDATE notifications SET consumed = TRUE, consumed_by_function_id = ?3
              WHERE message_uuid = (
                  SELECT message_uuid FROM notifications
-                 WHERE destination_uuid = ? AND topic = ? AND consumed = FALSE
+                 WHERE destination_uuid = ?1 AND topic = ?2 AND consumed = FALSE
                  ORDER BY created_at_epoch_ms ASC
                  LIMIT 1
              ) AND consumed = FALSE
@@ -1628,6 +1628,7 @@ impl StateProvider for SqliteProvider {
         )
         .bind(workflow_id)
         .bind(topic)
+        .bind(seq)
         .fetch_optional(&mut *tx)
         .await?;
 
