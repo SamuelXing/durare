@@ -251,21 +251,10 @@ impl Client {
         key: &str,
         timeout: Duration,
     ) -> Result<Option<T>> {
-        let deadline = std::time::Instant::now() + timeout;
-        loop {
-            if let Some(value) = self
-                .provider
-                .get_event_value(target_workflow_id, key)
-                .await?
-            {
-                return Ok(Some(serde_json::from_value(value)?));
-            }
-            let now = std::time::Instant::now();
-            if now >= deadline {
-                return Ok(None);
-            }
-            tokio::time::sleep((deadline - now).min(Duration::from_millis(25))).await;
-        }
+        crate::context::wait_for_event(self.provider.as_ref(), target_workflow_id, key, timeout)
+            .await?
+            .map(|value| Ok(serde_json::from_value(value)?))
+            .transpose()
     }
 
     /// A polling [`WorkflowHandle`] for an existing workflow. Errors if no
@@ -284,12 +273,12 @@ impl Client {
 
     /// List workflows matching `filter`.
     pub async fn list_workflows(&self, filter: &ListFilter) -> Result<Vec<WorkflowStatus>> {
-        self.provider.list_workflows(filter).await
+        crate::provider::observing(self.provider.list_workflows(filter)).await
     }
 
     /// The recorded steps of a workflow, ordered by step id.
     pub async fn get_workflow_steps(&self, workflow_id: &str) -> Result<Vec<StepInfo>> {
-        self.provider.get_workflow_steps(workflow_id).await
+        crate::provider::observing(self.provider.get_workflow_steps(workflow_id)).await
     }
 
     /// List a workflow's recorded operations with pagination and output loading
@@ -299,9 +288,11 @@ impl Client {
         workflow_id: &str,
         options: StepListOptions,
     ) -> Result<Vec<StepInfo>> {
-        self.provider
-            .get_workflow_steps_with_options(workflow_id, options)
-            .await
+        crate::provider::observing(
+            self.provider
+                .get_workflow_steps_with_options(workflow_id, options),
+        )
+        .await
     }
 
     /// Cancel a workflow: a non-terminal one is set `CANCELLED` and removed from
@@ -535,7 +526,7 @@ impl Client {
 
     /// Every registered application version, newest first.
     pub async fn list_application_versions(&self) -> Result<Vec<VersionInfo>> {
-        self.provider.list_application_versions().await
+        crate::provider::observing(self.provider.list_application_versions()).await
     }
 
     /// The latest registered application version, or `None` if none are

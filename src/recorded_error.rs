@@ -48,6 +48,7 @@ enum ErrorWire {
     MaxRecoveryAttemptsExceeded(String),
     ConflictingRegistration(String),
     Timeout,
+    QueryTimeout(std::time::Duration),
     UnexpectedStep {
         workflow_id: String,
         step_id: i32,

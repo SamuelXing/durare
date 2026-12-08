@@ -316,6 +316,9 @@ coalesced in the writing process and pushed by its notifier every 10 ms, off
 the write path, since a notifying commit holds a global lock. SQLite doesn't
 have that, so it polls instead. Stream reads poll on every backend (migration
 43 dropped the `streams` trigger, 44 the `workflow_events` one).
+A provider built with `listen_notify(false)` creates no trigger, holds no
+listening connection, pushes nothing and polls; it leaves a trigger a peer
+created in place.
 
 Finally, a lot of the later migrations (roughly 22 through 37) just drop full
 indexes and recreate them as **partial indexes** scoped to the rows the

@@ -1365,6 +1365,15 @@ impl DurableEngine {
         self
     }
 
+    /// Whether [`launch`](Self::launch) has started this engine's dispatchers.
+    fn is_launched(&self) -> bool {
+        !self
+            .dispatchers
+            .lock()
+            .expect("dispatcher lock poisoned")
+            .is_empty()
+    }
+
     /// Restrict which registered queues this process dispatches at
     /// [`launch`](Self::launch) to the named subset. By default every registered
     /// queue gets a dispatcher; call this before `launch` to have a process
@@ -1380,12 +1389,7 @@ impl DurableEngine {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        if !self
-            .dispatchers
-            .lock()
-            .expect("dispatcher lock poisoned")
-            .is_empty()
-        {
+        if self.is_launched() {
             return Err(Error::app(
                 "listen_queues must be called before launch; the dispatcher set is fixed while running",
             ));
@@ -1627,7 +1631,7 @@ impl DurableEngine {
     /// Every registered application version, newest first. Versions are recorded
     /// in `application_versions` when an engine of that version launches.
     pub async fn list_application_versions(&self) -> Result<Vec<VersionInfo>> {
-        self.provider.list_application_versions().await
+        crate::provider::observing(self.provider.list_application_versions()).await
     }
 
     /// The latest registered application version (most recent `version_timestamp`),
@@ -1911,15 +1915,15 @@ impl DurableEngine {
     /// Fails only if the queue-depth query does — use
     /// [`health`](Self::health) for a probe that never fails.
     pub async fn metrics(&self) -> Result<EngineMetrics> {
-        let rows = self
-            .provider
-            .get_workflow_aggregates(&WorkflowAggregateQuery {
-                by_queue_name: true,
-                select_count: true,
-                status: vec![STATUS_ENQUEUED.to_string()],
-                ..Default::default()
-            })
-            .await?;
+        // Scraped on an interval: a slow one must not pile up on the pool.
+        let depth = WorkflowAggregateQuery {
+            by_queue_name: true,
+            select_count: true,
+            status: vec![STATUS_ENQUEUED.to_string()],
+            ..Default::default()
+        };
+        let rows =
+            crate::provider::observing(self.provider.get_workflow_aggregates(&depth)).await?;
         // Every registered queue gets an entry (0 when idle), so exporters
         // see stable series; rows for unregistered queues (another process's
         // registrations against the shared database) are included as-is.
@@ -2295,21 +2299,10 @@ impl DurableEngine {
         key: &str,
         timeout: Duration,
     ) -> Result<Option<T>> {
-        let deadline = std::time::Instant::now() + timeout;
-        loop {
-            if let Some(value) = self
-                .provider
-                .get_event_value(target_workflow_id, key)
-                .await?
-            {
-                return Ok(Some(serde_json::from_value(value)?));
-            }
-            let now = std::time::Instant::now();
-            if now >= deadline {
-                return Ok(None);
-            }
-            tokio::time::sleep((deadline - now).min(Duration::from_millis(25))).await;
-        }
+        crate::context::wait_for_event(self.provider.as_ref(), target_workflow_id, key, timeout)
+            .await?
+            .map(|value| Ok(serde_json::from_value(value)?))
+            .transpose()
     }
 
     /// Get a [`WorkflowHandle`] for an existing workflow. The handle observes the
@@ -2327,9 +2320,29 @@ impl DurableEngine {
         ))
     }
 
+    /// Delete everything stored in the system database, keeping its schema:
+    /// every run, step, message, event, stream, schedule, queue and
+    /// application version, this application's and any other's. For clearing
+    /// state between tests, in place of a database per test.
+    ///
+    /// # Errors
+    ///
+    /// An application error once the engine is launched or while it has
+    /// workflows in flight, so a running application cannot reach it by
+    /// accident.
+    pub async fn reset_system_database(&self) -> Result<()> {
+        if self.is_launched() || !self.tasks.is_empty() {
+            return Err(Error::app(
+                "reset_system_database deletes every workflow in the system database: \
+                 call it before launch, with no workflow running",
+            ));
+        }
+        self.provider.reset().await
+    }
+
     /// List workflows matching `filter`.
     pub async fn list_workflows(&self, filter: &ListFilter) -> Result<Vec<WorkflowStatus>> {
-        self.provider.list_workflows(filter).await
+        crate::provider::observing(self.provider.list_workflows(filter)).await
     }
 
     /// Count workflows grouped by one or more `workflow_status` columns and/or a
@@ -2352,7 +2365,7 @@ impl DurableEngine {
                 "get_workflow_aggregates requires at least one selected aggregate",
             ));
         }
-        self.provider.get_workflow_aggregates(query).await
+        crate::provider::observing(self.provider.get_workflow_aggregates(query)).await
     }
 
     /// Aggregate step records grouped by function name / derived status and/or a
@@ -2375,14 +2388,14 @@ impl DurableEngine {
                 "get_step_aggregates requires at least one selected aggregate",
             ));
         }
-        self.provider.get_step_aggregates(query).await
+        crate::provider::observing(self.provider.get_step_aggregates(query)).await
     }
 
     /// List a workflow's recorded operations. Returns each durable step / sleep /
     /// send / child invocation as a [`StepInfo`], ordered by step id. Empty for
     /// an unknown workflow or one that has run no steps.
     pub async fn get_workflow_steps(&self, workflow_id: &str) -> Result<Vec<StepInfo>> {
-        self.provider.get_workflow_steps(workflow_id).await
+        crate::provider::observing(self.provider.get_workflow_steps(workflow_id)).await
     }
 
     /// List a workflow's recorded operations with pagination and output loading
@@ -2392,9 +2405,11 @@ impl DurableEngine {
         workflow_id: &str,
         options: StepListOptions,
     ) -> Result<Vec<StepInfo>> {
-        self.provider
-            .get_workflow_steps_with_options(workflow_id, options)
-            .await
+        crate::provider::observing(
+            self.provider
+                .get_workflow_steps_with_options(workflow_id, options),
+        )
+        .await
     }
 
     /// Re-run a recorded workflow's function against the code in this binary and
@@ -2489,7 +2504,10 @@ impl DurableEngine {
             .get(&registry_key(&status.name, status.config_name.as_deref()))
             .cloned()
             .ok_or_else(|| Error::UnknownWorkflow(status.name.clone()))?;
+        // The provider's read, not the listing: a verification cut short by
+        // the observability timeout would be worse than a slow one.
         let recorded = self
+            .provider
             .get_workflow_steps(workflow_id)
             .await
             .map_err(crate::execution::observation_error)?;
@@ -2542,7 +2560,7 @@ impl DurableEngine {
 
     /// All `(key, value)` events a workflow has set (`set_event`), ordered by key.
     pub async fn list_workflow_events(&self, workflow_id: &str) -> Result<Vec<(String, Value)>> {
-        self.provider.list_workflow_events(workflow_id).await
+        crate::provider::observing(self.provider.list_workflow_events(workflow_id)).await
     }
 
     /// All notifications in a workflow's `send`/`recv` mailbox, oldest first

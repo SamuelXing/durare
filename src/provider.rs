@@ -240,6 +240,27 @@ pub(crate) fn group_stream_rows(
 /// the producer is still active.
 const STREAM_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
+tokio::task_local! {
+    /// Set while a caller-facing listing runs (see [`observing`]).
+    static OBSERVING: ();
+}
+
+/// Run a read-only listing made on a caller's behalf: workflow and step
+/// listings, events, aggregates, application versions. A backend that can
+/// bound a statement bounds the ones made inside, so a scan over a large
+/// history cannot hold a connection for as long as the database will run it.
+/// The same queries made by the engine for its own work (recovery, retention,
+/// cancelling children) run outside and are never cut short.
+pub(crate) async fn observing<F: std::future::Future>(listing: F) -> F::Output {
+    OBSERVING.scope((), listing).await
+}
+
+/// Whether the current task is inside [`observing`].
+#[cfg(feature = "postgres")]
+pub(crate) fn is_observing() -> bool {
+    OBSERVING.try_with(|_| ()).is_ok()
+}
+
 /// How many workflows one garbage-collection `DELETE` may remove: collection
 /// over a large backlog runs as a sequence of short transactions of this size,
 /// so vacuum keeps up and the hot `workflow_status` table is never pinned by
@@ -1634,6 +1655,20 @@ pub trait StateProvider: Send + Sync {
     /// Bring the backend up: create and migrate its schema, or only verify it
     /// for a provider configured not to migrate.
     async fn init(&self) -> Result<()>;
+
+    /// Delete every row of the system tables this version knows, keeping the
+    /// schema and the version it records: every run, step, message, event,
+    /// stream, schedule, queue and application version any process has stored.
+    /// Application tables are left alone, wherever they live. For clearing
+    /// state between tests. Nothing guards it: a process that is running
+    /// against the database loses its work. Prefer
+    /// [`DurableEngine::reset_system_database`](crate::DurableEngine::reset_system_database),
+    /// which refuses once the engine is launched.
+    ///
+    /// The default refuses, for a backend that does not implement it.
+    async fn reset(&self) -> Result<()> {
+        Err(Error::app("this backend does not support `reset`"))
+    }
 
     /// Probe the backend for a readiness check: is it reachable, and is its
     /// system schema present and at least as new as this binary expects? One

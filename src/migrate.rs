@@ -14,6 +14,24 @@
 use crate::error::{Error, Result};
 use sqlx::migrate::{Migration, Migrator};
 
+/// The tables that hold the system's state, in the order writers take them:
+/// every table the migrations create but the ledger. A table a newer peer has
+/// added is not here, so nothing this binary does by this list touches it.
+pub(crate) const SYSTEM_TABLES: [&str; 12] = [
+    "workflow_status",
+    "operation_outputs",
+    "workflow_input",
+    "workflow_output",
+    "notifications",
+    "workflow_events",
+    "workflow_events_history",
+    "streams",
+    "workflow_schedules",
+    "application_versions",
+    "queues",
+    "event_dispatch_kv",
+];
+
 /// The shared ledger: one row, `version BIGINT`.
 pub(crate) const LEDGER: &str = "dbos_migrations";
 

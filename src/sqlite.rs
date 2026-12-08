@@ -851,6 +851,17 @@ impl StateProvider for SqliteProvider {
         crate::migrate::check_current(recorded, crate::migrate::latest(&MIGRATOR))
     }
 
+    async fn reset(&self) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        // The runs go first and take their dependents with them.
+        for table in crate::migrate::SYSTEM_TABLES {
+            sqlx::query(&format!("DELETE FROM {table}"))
+                .execute(&mut *tx)
+                .await?;
+        }
+        Ok(tx.commit().await?)
+    }
+
     async fn init(&self) -> Result<()> {
         if self.skip_migrations {
             return self.ping().await.map_err(crate::migrate::not_migrating);

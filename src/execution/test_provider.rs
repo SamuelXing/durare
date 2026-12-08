@@ -116,6 +116,9 @@ impl StateProvider for FaultProvider {
     async fn init(&self) -> Result<()> {
         self.inner.init().await
     }
+    async fn reset(&self) -> Result<()> {
+        self.inner.reset().await
+    }
     async fn insert_workflow_status(
         &self,
         status: WorkflowStatus,
