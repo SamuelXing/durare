@@ -8,6 +8,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `PostgresProvider::skip_migrations` and `SqliteProvider::skip_migrations`:
+  `init` verifies the system schema instead of creating and migrating it, for
+  application processes whose database role may not change the schema. It
+  fails when the schema is missing or older than the binary needs, and accepts
+  one that is newer. Migrate out of band with `init` on a provider without the
+  option (#205).
 - Migrations 110 to 130, which bring the system schema level with the Go SDK's.
   This is schema only: new columns durare does not write
   (`operation_outputs.retention_timestamp`, `workflow_status.creator_xid` and
@@ -20,15 +26,13 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   durare had taken to 126 alone would never get 110 to 125 from a peer.
 
   **Upgrade note.** The migrations run in one transaction, which keeps every
-  lock it takes until it commits. On Postgres it locks `operation_outputs`,
-  `workflow_status` and `notifications` against reads and writes while it
-  builds two indexes over all of `operation_outputs` (111, 119) and four
-  partial indexes over `workflow_status` (115, 117, 127, 128), so workers on
-  the old version stall for that long. A worker writing a step at that moment
-  can also deadlock with the migration; if Postgres aborts the migration, the
-  start fails and can be retried. On SQLite, 112 copies `operation_outputs`.
-  On a database with a large history, stop the old workers or start the new
-  version in a quiet window.
+  lock it takes until it commits. On Postgres it locks the system tables
+  against reads and writes while it builds two indexes over all of
+  `operation_outputs` (111, 119) and four partial indexes over
+  `workflow_status` (115, 117, 127, 128), so workers on the old version stall
+  for that long. On SQLite, 112 copies `operation_outputs`. On a database with
+  a large history, stop the old workers or start the new version in a quiet
+  window.
 
 - Migrations 100 to 107, the first of the history every DBOS SDK defines at
   the same version: an `application_name` column on `workflow_status`,
@@ -130,6 +134,21 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- A Postgres migration no longer waits without bound for a table an open
+  transaction holds, with every later query on that table queued behind it. It
+  now takes all its table locks before the first migration runs and waits five
+  seconds for each (`PostgresProvider::migration_lock_timeout`); on a timeout
+  or a deadlock the attempt rolls back, having changed nothing, and is made
+  again a second later, five times in all before `init` fails. A database
+  where a transaction stays open on a system table for longer than that now
+  fails to start instead of stalling. Every system table is locked for the
+  length of the migration, including ones the pending migrations do not touch
+  (#277).
+- The Postgres migrations and the data-source completion table spell their
+  32-bit integer columns and function arguments `INT4` instead of `INTEGER`,
+  as the Go SDK's do and as migration 38's own function already did. The two
+  are one type on Postgres, so nothing changes there; on CockroachDB
+  `INTEGER` is 64-bit. Not run against CockroachDB (#200).
 - Migration 44 drops the per-row `workflow_events` NOTIFY trigger migration 1
   created, as the Go and Python SDKs do at that index. A Postgres provider now
   wakes its own `get_event` waiters the moment a `set_event` commits and pushes

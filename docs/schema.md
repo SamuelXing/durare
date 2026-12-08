@@ -24,7 +24,16 @@ database: a peer that finds tables but no ledger starts from migration 1 and
 fails on the first table. SQLite adoption repairs the timestamp defaults
 older durare databases omitted before publishing the shared version, so peer
 writers can omit those columns. The repair and ledger update commit together;
-legacy migration files and their checksums remain unchanged.
+the legacy ledger and its checksums remain unchanged.
+
+On Postgres a migration takes every table lock it needs before it changes
+anything, and waits at most five seconds for each
+(`PostgresProvider::migration_lock_timeout`). A long transaction on a system
+table therefore holds the fleet's queries behind the migration for that long
+per attempt, not for as long as it stays open: the attempt rolls back and is
+made again, five times before the start fails. A process whose role may not
+change the schema is built with `skip_migrations`; it verifies the recorded
+version and refuses to start against a schema that is missing or behind.
 
 Most of it revolves around a single table, `workflow_status`, which has one row
 per workflow run. The tables that record side effects (steps, messages, events,

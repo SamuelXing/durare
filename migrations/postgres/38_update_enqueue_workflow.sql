@@ -4,7 +4,7 @@
 -- function is dropped first so only the new signature remains.
 
 DROP FUNCTION IF EXISTS enqueue_workflow(
-    TEXT, TEXT, JSON[], JSON, TEXT, TEXT, TEXT, TEXT, BIGINT, BIGINT, TEXT, INTEGER, TEXT
+    TEXT, TEXT, JSON[], JSON, TEXT, TEXT, TEXT, TEXT, BIGINT, BIGINT, TEXT, INT4, TEXT
 );
 
 CREATE OR REPLACE FUNCTION enqueue_workflow(

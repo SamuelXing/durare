@@ -163,7 +163,7 @@ const COMPLETION_COLUMNS: &str = "workflow_id, step_id, output, error, serializa
 /// CREATE SCHEMA IF NOT EXISTS "dbos";
 /// CREATE TABLE IF NOT EXISTS "dbos".transaction_completion (
 ///     workflow_id   TEXT NOT NULL,
-///     step_id       INT  NOT NULL,
+///     step_id       INT4  NOT NULL,
 ///     output        TEXT,
 ///     error         TEXT,
 ///     serialization TEXT,
@@ -217,7 +217,7 @@ impl PgDataSource {
         sqlx::query(&format!(
             "CREATE TABLE IF NOT EXISTS {table} (
                  workflow_id TEXT NOT NULL,
-                 step_id INT NOT NULL,
+                 step_id INT4 NOT NULL,
                  output TEXT,
                  error TEXT,
                  serialization TEXT,

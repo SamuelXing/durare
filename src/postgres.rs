@@ -432,6 +432,28 @@ pub(crate) fn step_inserted(workflow_id: &str, won: Option<bool>) -> Result<bool
 /// A server defaulting to a stricter level would not give it that.
 const READ_COMMITTED_BEGIN: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
 
+/// The default for [`PostgresProvider::migration_lock_timeout`].
+const MIGRATION_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+/// How many times a migration rolled back by a lock timeout or a deadlock is
+/// attempted, and the pause between attempts.
+const MIGRATION_ATTEMPTS: u32 = 5;
+const MIGRATION_RETRY_PAUSE: Duration = Duration::from_secs(1);
+/// The tables migrations change, in the order writers take them: locked
+/// together before the first migration runs.
+const MIGRATED_TABLES: [&str; 11] = [
+    "workflow_status",
+    "operation_outputs",
+    "workflow_input",
+    "workflow_output",
+    "notifications",
+    "workflow_events",
+    "workflow_events_history",
+    "streams",
+    "workflow_schedules",
+    "application_versions",
+    "queues",
+];
+
 /// Postgres-backed [`StateProvider`], built on sqlx and the canonical DBOS
 /// schema (`workflow_status` / `operation_outputs`).
 pub struct PostgresProvider {
@@ -459,6 +481,11 @@ pub struct PostgresProvider {
     tables: SystemTables,
     /// Ensures the listener task is spawned at most once (on the first `init`).
     listener_started: AtomicBool,
+    /// Whether `init` verifies the schema instead of creating and migrating it.
+    skip_migrations: bool,
+    /// How long a migration waits for a table lock before the attempt is
+    /// abandoned; zero waits without bound.
+    migration_lock_timeout: Duration,
 }
 
 impl PostgresProvider {
@@ -639,6 +666,8 @@ impl PostgresProvider {
             listener_started: AtomicBool::new(false),
             identity: crate::provider::ProviderIdentity::new(),
             tables: SystemTables::new(""),
+            skip_migrations: false,
+            migration_lock_timeout: MIGRATION_LOCK_TIMEOUT,
         }
     }
 
@@ -687,7 +716,48 @@ impl PostgresProvider {
         self
     }
 
-    /// Run the embedded migrations on one held connection. The migrations'
+    /// Verify the system schema on `init` instead of creating and migrating
+    /// it, for a process whose database role may not change the schema.
+    ///
+    /// `init` then creates nothing: it reads the recorded schema version and
+    /// fails if the schema is missing or older than this binary needs. A schema
+    /// newer than this binary passes, as it does when migrating. Migrate out of
+    /// band by calling `init` on a provider without this option, from a role
+    /// that owns the schema, before the application processes start.
+    ///
+    /// A [`Client`](crate::Client) never calls `init`; a client-only process
+    /// that wants this check calls it on the provider itself.
+    pub fn skip_migrations(mut self) -> Self {
+        self.skip_migrations = true;
+        self
+    }
+
+    /// How long a migration waits for the system tables before giving up the
+    /// attempt. Defaults to five seconds; `Duration::ZERO` waits without bound.
+    ///
+    /// A migration needs exclusive locks, which queue behind every open
+    /// transaction that has touched a system table, while every later query
+    /// on that table queues behind the migration. It takes all its locks
+    /// before changing anything, and the timeout bounds the wait for each: the
+    /// attempt is rolled back, which lets the queued queries through, and is
+    /// made again a second later, five times in all before `init` fails. Once
+    /// it holds the locks the migration runs to the end, however long its
+    /// index builds take. The wait for another durare process that is itself
+    /// migrating is not bounded by this.
+    pub fn migration_lock_timeout(mut self, timeout: Duration) -> Self {
+        // Postgres counts whole milliseconds in an `int`, and reads zero as
+        // no limit: keep a short timeout from becoming none.
+        self.migration_lock_timeout = if timeout.is_zero() {
+            timeout
+        } else {
+            timeout.clamp(
+                Duration::from_millis(1),
+                Duration::from_millis(i32::MAX as u64),
+            )
+        };
+        self
+    }
+
     /// Warn if the database still holds workflows whose `application_version` is
     /// the legacy empty string.
     ///
@@ -726,6 +796,31 @@ impl PostgresProvider {
         }
     }
 
+    /// Make sure the system-tables schema exists before migrating into it.
+    /// `from_pool` leaves `schema` empty and skips this: the caller's pool
+    /// decides where names resolve.
+    async fn create_schema(&self) -> Result<()> {
+        if self.schema.is_empty() {
+            return Ok(());
+        }
+        match sqlx::query(&format!("CREATE SCHEMA IF NOT EXISTS {}", self.schema))
+            .execute(&self.pool)
+            .await
+        {
+            Ok(_) => Ok(()),
+            // `IF NOT EXISTS` is not race-safe: two concurrent creators can
+            // both pass the existence check, and the loser fails on the
+            // catalog's unique constraint (23505) or `duplicate_schema`
+            // (42P06). Either way the schema exists now.
+            Err(sqlx::Error::Database(db))
+                if matches!(db.code().as_deref(), Some("23505") | Some("42P06")) =>
+            {
+                Ok(())
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Bring the system schema to the version this binary embeds, recording it
     /// in the shared `dbos_migrations` ledger (see [`crate::migrate`]). The
     /// migrations' DDL is unqualified and lands where the connection's
@@ -747,12 +842,57 @@ impl PostgresProvider {
         {
             return Ok(());
         }
-        // Everything else happens in one transaction under an advisory lock:
-        // two durare processes starting together apply the pending set once,
-        // and no peer sees a migration half-applied.
+        // An attempt that could not take the table locks in time, or lost a
+        // deadlock to a live writer, rolled back before it changed anything:
+        // make it again.
+        let timed_out = |e: &Error| {
+            // lock_not_available
+            matches!(e, Error::Db(sqlx::Error::Database(db)) if db.code().as_deref() == Some("55P03"))
+        };
+        for attempt in 1..MIGRATION_ATTEMPTS {
+            match self.migrate_once(&mut conn, latest).await {
+                Ok(()) => return Ok(()),
+                Err(e) if timed_out(&e) || e.is_tx_conflict() => {
+                    tracing::warn!(
+                        attempt,
+                        error = %e,
+                        "system schema migration was rolled back; trying again"
+                    );
+                    tokio::time::sleep(MIGRATION_RETRY_PAUSE).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        self.migrate_once(&mut conn, latest).await.map_err(|e| {
+            if !timed_out(&e) {
+                return e;
+            }
+            Error::app_source(
+                format!(
+                    "system schema migration could not lock the system tables within {:?} \
+                     in {MIGRATION_ATTEMPTS} attempts: another transaction is holding one \
+                     open. End that transaction and start again, or raise \
+                     `migration_lock_timeout`",
+                    self.migration_lock_timeout
+                ),
+                e,
+            )
+        })
+    }
+
+    /// One attempt at applying every pending migration: one transaction under
+    /// an advisory lock, so two durare processes starting together apply the
+    /// pending set once, and no peer sees a migration half-applied.
+    async fn migrate_once(&self, conn: &mut sqlx::PgConnection, latest: i64) -> Result<()> {
         let mut tx = conn.begin().await?;
         sqlx::query("SELECT pg_advisory_xact_lock($1)")
             .bind(crate::migrate::lock_key(&self.schema))
+            .execute(&mut *tx)
+            .await?;
+        // Set after the advisory lock, which another durare process may
+        // rightly hold for as long as its own migrations take.
+        sqlx::query("SELECT set_config('lock_timeout', $1, true)")
+            .bind(self.migration_lock_timeout.as_millis().to_string())
             .execute(&mut *tx)
             .await?;
         sqlx::query(&format!(
@@ -789,6 +929,25 @@ impl PostgresProvider {
                 .await?;
             if occupied {
                 return Err(Error::app(crate::migrate::UNRECORDED_SCHEMA));
+            }
+        }
+        if applied < latest {
+            // Every lock the migrations need, taken before the first of them
+            // runs: a timeout or a deadlock then costs nothing but the wait,
+            // where one met halfway would throw away the indexes built so far.
+            let existing: Vec<String> = sqlx::query_scalar(
+                "SELECT t FROM unnest($1::text[]) WITH ORDINALITY AS u(t, n)
+                 WHERE to_regclass(t) IS NOT NULL ORDER BY n",
+            )
+            .bind(&MIGRATED_TABLES[..])
+            .fetch_all(&mut *tx)
+            .await?;
+            if !existing.is_empty() {
+                let lock = format!(
+                    "LOCK TABLE {} IN ACCESS EXCLUSIVE MODE",
+                    existing.join(", ")
+                );
+                (&mut *tx).execute(lock.as_str()).await?;
             }
         }
         for migration in crate::migrate::pending(&MIGRATOR, applied) {
@@ -1637,31 +1796,14 @@ impl StateProvider for PostgresProvider {
     }
 
     async fn init(&self) -> Result<()> {
-        // Make sure the system-tables schema exists before migrating into it.
-        // `from_pool` leaves `schema` empty and skips this — the caller's pool
-        // decides where names resolve.
-        if !self.schema.is_empty() {
-            if let Err(e) = sqlx::query(&format!("CREATE SCHEMA IF NOT EXISTS {}", self.schema))
-                .execute(&self.pool)
-                .await
-            {
-                // `IF NOT EXISTS` is not race-safe: two concurrent creators can
-                // both pass the existence check, and the loser fails on the
-                // catalog's unique constraint (23505) or `duplicate_schema`
-                // (42P06). Either way the schema exists now — proceed.
-                let benign = matches!(
-                    &e,
-                    sqlx::Error::Database(db)
-                        if matches!(db.code().as_deref(), Some("23505") | Some("42P06"))
-                );
-                if !benign {
-                    return Err(e.into());
-                }
-            }
+        if self.skip_migrations {
+            self.ping().await.map_err(crate::migrate::not_migrating)?;
+        } else {
+            self.create_schema().await?;
+            // Apply what the shared ledger says is still pending; safe on every
+            // startup, and it upgrades an existing database in place.
+            self.run_migrations().await?;
         }
-        // Apply what the shared ledger says is still pending; safe on every
-        // startup, and it upgrades an existing database in place.
-        self.run_migrations().await?;
         self.warn_on_legacy_empty_app_version().await;
         // Start the LISTEN/NOTIFY listener once (it powers watch_change). Spawned
         // here so it only runs for a provider that has been brought up; cancelled

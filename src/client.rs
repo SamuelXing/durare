@@ -58,7 +58,9 @@ pub struct Client {
 impl Client {
     /// Build a client over an existing [`StateProvider`] (e.g. a
     /// [`PostgresProvider`](crate::PostgresProvider) connected to the system
-    /// database). The database must already be initialized by the application.
+    /// database). The database must already be initialized by the application. A
+    /// client never calls `init`: to check the schema version first, call it on
+    /// a provider built with `skip_migrations`.
     ///
     /// Enqueued work has an empty application version by default, so only
     /// workers on the latest registered application version can claim it. Use
