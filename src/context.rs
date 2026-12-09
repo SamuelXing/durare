@@ -2576,6 +2576,294 @@ impl DurableContext {
         })
     }
 
+    /// Run `observe` at its own position under the reserved `name`, recording
+    /// what it returns, value or error, and replaying that record from then
+    /// on. The machinery behind the calls a workflow makes about other
+    /// workflows: what they answer changes with every moment, so a workflow
+    /// that branches on the answer has to see the same one on every replay.
+    ///
+    /// `observe` reports a storage failure through
+    /// [`Execution::storage`](crate::execution::Execution::storage), which
+    /// interrupts this execution: nothing is recorded for it, and recovery asks
+    /// again.
+    fn observation<'a, T, F, Fut>(&'a self, name: &'static str, observe: F) -> PendingStep<'a, T>
+    where
+        T: Serialize + DeserializeOwned + Send + 'a,
+        F: FnOnce() -> Fut + Send + 'a,
+        Fut: Future<Output = Result<T>> + Send + 'a,
+    {
+        let position = claim!(self, name);
+        let seq = position.seq();
+        PendingStep::new(position, self.observation_at(seq, name, observe))
+    }
+
+    /// [`observation`](Self::observation) at a position already claimed.
+    async fn observation_at<T, F, Fut>(&self, seq: i32, name: &str, observe: F) -> Result<T>
+    where
+        T: Serialize + DeserializeOwned,
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
+        let started = chrono::Utc::now().timestamp_millis();
+        if let Some(stored) = self.replay_or_guard::<T>(seq, name).await? {
+            return Ok(stored);
+        }
+        match observe().await {
+            Ok(seen) => self.checkpoint(seq, name, seen, Some(started)).await,
+            Err(e) if e.is_cancellation_for(&self.workflow_id) => Err(e),
+            Err(e) => self.record_failure(seq, name, e, Some(started)).await,
+        }
+    }
+
+    /// Wait until one of the workflows `ids` has finished, and return the first
+    /// of them in the order given: a tie has one answer, where the order the
+    /// database returns rows in has none. Reads no payloads while it waits,
+    /// and gives up when this workflow is cancelled meanwhile.
+    async fn first_finished(&self, ids: &[String]) -> Result<String> {
+        let finished = crate::provider::ListFilter {
+            workflow_ids: ids.to_vec(),
+            status: crate::provider::TERMINAL_STATUSES
+                .map(str::to_owned)
+                .to_vec(),
+            load_input: false,
+            load_output: false,
+            ..Default::default()
+        };
+        // About once a second.
+        const OWN_STATE_EVERY: u32 = 10;
+        for poll in 1_u32.. {
+            let rows = self
+                .execution
+                .storage(self.provider.list_workflows(&finished).await)?;
+            if let Some(id) = ids.iter().find(|id| rows.iter().any(|row| row.id == **id)) {
+                return Ok(id.clone());
+            }
+            if poll % OWN_STATE_EVERY == 0 {
+                let own = self
+                    .execution
+                    .storage(self.provider.get_workflow_status(&self.workflow_id).await)?;
+                if own.is_some_and(|row| row.status == STATUS_CANCELLED) {
+                    return Err(Error::Cancelled(self.workflow_id.clone()));
+                }
+            }
+            tokio::time::sleep(crate::handle::RESULT_POLL_INTERVAL).await;
+        }
+        unreachable!("the poll count does not run out")
+    }
+
+    /// The status of workflow `workflow_id` as of this call, or `None` if no
+    /// such workflow exists. Recorded as a `DBOS.getStatus` step: a replay
+    /// returns the status this call first saw, not the current one, so a
+    /// workflow may branch on it.
+    ///
+    /// The whole row is stored in this workflow's history, the other
+    /// workflow's input and output included.
+    /// [`WorkflowHandle::get_status`] reads the current status and records
+    /// nothing; inside a workflow, prefer this.
+    ///
+    /// ```no_run
+    /// # use durare::{DurableContext, Result, STATUS_SUCCESS};
+    /// # async fn demo(ctx: DurableContext) -> Result<()> {
+    /// let done = ctx
+    ///     .get_workflow_status("order-42")
+    ///     .await?
+    ///     .is_some_and(|status| status.status == STATUS_SUCCESS);
+    /// # let _ = done;
+    /// # Ok(()) }
+    /// ```
+    pub fn get_workflow_status(
+        &self,
+        workflow_id: &str,
+    ) -> PendingStep<'_, Option<crate::provider::WorkflowStatus>> {
+        let workflow_id = workflow_id.to_owned();
+        self.observation("DBOS.getStatus", move || async move {
+            self.execution
+                .storage(self.provider.get_workflow_status(&workflow_id).await)
+        })
+    }
+
+    /// Wait for the workflow behind `handle` to finish and return its output.
+    /// Recorded as a `DBOS.getResult` step holding the output or the error, so
+    /// a replay returns the same outcome without waiting and without reading
+    /// the other workflow again, even if it has since been deleted or resumed.
+    ///
+    /// [`WorkflowHandle::result`] waits the same way and records nothing;
+    /// inside a workflow, prefer this.
+    ///
+    /// ```no_run
+    /// # use durare::{DurableContext, Result, WorkflowOptions};
+    /// # async fn demo(ctx: DurableContext) -> Result<()> {
+    /// let child = ctx.start_workflow::<_, i64>("child", 7, WorkflowOptions::default()).await?;
+    /// let total = ctx.get_result(&child).await?;
+    /// # let _ = total;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The awaited workflow's own error, [`Error::Cancelled`] if it was
+    /// cancelled, or [`Error::MaxRecoveryAttemptsExceeded`] if it was parked,
+    /// each recorded and replayed. An output that does not decode as `O` is a
+    /// decode error and is not recorded: the output is, so the same call with
+    /// the right type succeeds on a replay. A workflow that does not exist is
+    /// waited for indefinitely. Asking for this workflow's own result is
+    /// refused before a position is taken.
+    pub fn get_result<'a, O>(&'a self, handle: &WorkflowHandle<O>) -> PendingStep<'a, O>
+    where
+        O: DeserializeOwned + Send + 'a,
+    {
+        self.get_workflow_result(handle.id())
+    }
+
+    /// [`get_result`](Self::get_result) for a workflow known by id.
+    pub fn get_workflow_result<'a, O>(&'a self, workflow_id: &str) -> PendingStep<'a, O>
+    where
+        O: DeserializeOwned + Send + 'a,
+    {
+        if workflow_id == self.workflow_id {
+            return PendingStep::failed(Error::app(
+                "get_result: a workflow cannot wait for its own result",
+            ));
+        }
+        let awaited = [workflow_id.to_owned()];
+        let position = claim!(self, "DBOS.getResult");
+        let seq = position.seq();
+        PendingStep::new(position, async move {
+            let output: Value = self
+                .observation_at(seq, "DBOS.getResult", || async {
+                    let id = self.first_finished(&awaited).await?;
+                    let row = self
+                        .execution
+                        .storage(self.provider.get_workflow_status(&id).await)?
+                        .ok_or_else(|| Error::nonexistent_workflow(&id))?;
+                    // An error record that cannot be read is a storage failure.
+                    self.execution
+                        .storage(crate::handle::terminal_outcome(row))?
+                })
+                .await?;
+            Ok(serde_json::from_value(output)?)
+        })
+    }
+
+    /// Wait until one of `handles` has finished and return its index. Recorded
+    /// as a `DBOS.waitFirst` step holding the winning workflow's id, so a
+    /// replay names the same winner without waiting. Racing handles with
+    /// `tokio::select!` is not replay-safe: the order workflows finish in is
+    /// not recorded.
+    ///
+    /// Finished means it will not run again by itself: succeeded, failed,
+    /// cancelled, or parked past its recovery limit. Only the winner is
+    /// recorded; read its outcome with [`get_result`](Self::get_result). When
+    /// several have already finished, the first of them in `handles` wins. A
+    /// handle whose workflow does not exist never wins.
+    ///
+    /// ```no_run
+    /// # use durare::{DurableContext, Result, WorkflowOptions};
+    /// # async fn demo(ctx: DurableContext) -> Result<()> {
+    /// let racers = [
+    ///     ctx.start_workflow::<_, String>("fetch", "primary", WorkflowOptions::default()).await?,
+    ///     ctx.start_workflow::<_, String>("fetch", "mirror", WorkflowOptions::default()).await?,
+    /// ];
+    /// let first = ctx.wait_first(&racers).await?;
+    /// let body = ctx.get_result(&racers[first]).await?;
+    /// # let _ = body;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// An application error, before any position is taken, for an empty
+    /// `handles`, one that names a workflow twice, or one that names this
+    /// workflow. [`Error::UnexpectedStep`] on a replay whose `handles` no
+    /// longer include the recorded winner.
+    pub fn wait_first<'a, O>(&'a self, handles: &[WorkflowHandle<O>]) -> PendingStep<'a, usize> {
+        let ids: Vec<String> = handles.iter().map(|h| h.id().to_owned()).collect();
+        let mut seen = std::collections::HashSet::new();
+        let refused = if ids.is_empty() {
+            Some("handles must not be empty".to_owned())
+        } else if ids.contains(&self.workflow_id) {
+            Some("a workflow cannot wait for itself".to_owned())
+        } else {
+            ids.iter()
+                .find(|id| !seen.insert(id.as_str()))
+                .map(|twice| format!("workflow `{twice}` is named twice"))
+        };
+        if let Some(why) = refused {
+            return PendingStep::failed(Error::app(format!("wait_first: {why}")));
+        }
+        const NAME: &str = "DBOS.waitFirst";
+        let position = claim!(self, NAME);
+        let seq = position.seq();
+        PendingStep::new(position, async move {
+            let winner: String = self
+                .observation_at(seq, NAME, || self.first_finished(&ids))
+                .await?;
+            match ids.iter().position(|id| *id == winner) {
+                Some(index) => Ok(index),
+                // The record is of another race than the one the code now runs.
+                None => {
+                    let recorded = format!("{NAME} won by `{winner}`");
+                    if let Some(verify) = &self.verify {
+                        verify.saw(Divergence::Mismatch {
+                            position: seq,
+                            expected: NAME.to_owned(),
+                            recorded: recorded.clone(),
+                        });
+                    }
+                    Err(Error::unexpected_step(
+                        &self.workflow_id,
+                        seq,
+                        NAME,
+                        recorded,
+                    ))
+                }
+            }
+        })
+    }
+
+    /// The workflows matching `filter` as of this call. Recorded as a
+    /// `DBOS.listWorkflows` step holding the whole listing, so a replay sees
+    /// the same rows. Everything listed is stored in this workflow's history:
+    /// set a [`limit`](crate::ListFilter::limit), and turn
+    /// [`load_input`](crate::ListFilter::load_input) and
+    /// [`load_output`](crate::ListFilter::load_output) off unless the workflow
+    /// reads them. A default filter lists every workflow with its payloads.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::QueryTimeout`] when the listing runs past the provider's
+    /// observability timeout, recorded and replayed like any other outcome.
+    pub fn list_workflows(
+        &self,
+        filter: &crate::provider::ListFilter,
+    ) -> PendingStep<'_, Vec<crate::provider::WorkflowStatus>> {
+        let filter = filter.clone();
+        self.observation("DBOS.listWorkflows", move || async move {
+            self.execution
+                .storage(crate::provider::observing(self.provider.list_workflows(&filter)).await)
+        })
+    }
+
+    /// The recorded operations of workflow `workflow_id` as of this call, in
+    /// step order. Recorded as a `DBOS.listWorkflowSteps` step holding the
+    /// listing, so a replay sees the same steps. The listing is stored in this
+    /// workflow's history with every step's output.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::QueryTimeout`], as [`list_workflows`](Self::list_workflows).
+    pub fn list_workflow_steps(
+        &self,
+        workflow_id: &str,
+    ) -> PendingStep<'_, Vec<crate::provider::StepInfo>> {
+        let workflow_id = workflow_id.to_owned();
+        self.observation("DBOS.listWorkflowSteps", move || async move {
+            self.execution.storage(
+                crate::provider::observing(self.provider.get_workflow_steps(&workflow_id)).await,
+            )
+        })
+    }
+
     /// A durable wall-clock read. Records the current instant on first execution
     /// and replays that same instant thereafter, so a timestamp taken inside a
     /// workflow is stable across recovery — where a bare `Utc::now()` would

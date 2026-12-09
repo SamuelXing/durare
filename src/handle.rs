@@ -29,10 +29,13 @@ pub struct WorkflowResultOptions {
     pub timeout: Option<Duration>,
 }
 
+/// How often a wait on another workflow re-reads its row, by default.
+pub(crate) const RESULT_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
 impl Default for WorkflowResultOptions {
     fn default() -> Self {
         Self {
-            polling_interval: Duration::from_millis(100),
+            polling_interval: RESULT_POLL_INTERVAL,
             timeout: None,
         }
     }
@@ -266,28 +269,30 @@ impl<O: DeserializeOwned> WorkflowHandle<O> {
 
     /// Convert a terminal status row into a typed `Result`.
     fn terminal_to_result(&self, status: WorkflowStatus) -> Result<O> {
-        match status.status.as_str() {
-            STATUS_CANCELLED => Err(Error::Cancelled(self.id.clone())),
-            // A workflow parked past its recovery-attempt cap has no result;
-            // surface the typed error instead of trying to decode a null output
-            // (which for a unit-typed workflow would spuriously succeed).
-            STATUS_MAX_RECOVERY_ATTEMPTS_EXCEEDED => {
-                Err(Error::MaxRecoveryAttemptsExceeded(self.id.clone()))
-            }
-            // Use the same decoder as initial completion and step replay.
-            STATUS_ERROR => Err(crate::recorded_error::try_from_parts(
-                status
-                    .error
-                    .unwrap_or_else(|| "workflow failed".to_string()),
-                status.error_info,
-            )
-            .map_err(crate::execution::observation_error)?),
-            _ => {
-                let output = status.output.unwrap_or(Value::Null);
-                Ok(serde_json::from_value(output)?)
-            }
-        }
+        let output = terminal_outcome(status).map_err(crate::execution::observation_error)??;
+        Ok(serde_json::from_value(output)?)
     }
+}
+
+/// How a finished workflow's row reads as an outcome: its output, or the error
+/// it ended with. The outer error is a stored error record that cannot be
+/// read, which each caller treats by its own rule.
+pub(crate) fn terminal_outcome(status: WorkflowStatus) -> Result<Result<Value>> {
+    Ok(match status.status.as_str() {
+        STATUS_CANCELLED => Err(Error::Cancelled(status.id)),
+        // A workflow parked past its recovery-attempt cap has no result;
+        // surface the typed error instead of trying to decode a null output
+        // (which for a unit-typed workflow would spuriously succeed).
+        STATUS_MAX_RECOVERY_ATTEMPTS_EXCEEDED => Err(Error::MaxRecoveryAttemptsExceeded(status.id)),
+        // Use the same decoder as initial completion and step replay.
+        STATUS_ERROR => Err(crate::recorded_error::try_from_parts(
+            status
+                .error
+                .unwrap_or_else(|| "workflow failed".to_string()),
+            status.error_info,
+        )?),
+        _ => Ok(status.output.unwrap_or(Value::Null)),
+    })
 }
 
 /// `handle.await` resolves to the workflow's typed output — sugar for

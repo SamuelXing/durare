@@ -8,6 +8,22 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Recorded calls a workflow makes about other workflows, on `DurableContext`:
+  `get_workflow_status`, `get_result` and `get_workflow_result`,
+  `list_workflows` and `list_workflow_steps`. Each takes a position and
+  records what it first saw under the name the reference SDKs use
+  (`DBOS.getStatus`, `DBOS.getResult`, `DBOS.listWorkflows`,
+  `DBOS.listWorkflowSteps`), so a workflow that branches on another
+  workflow's state takes the same branch on every replay. A result records the
+  awaited workflow's output or its error. `WorkflowHandle::get_status` and
+  `::result` are unchanged: they still read the current state and record
+  nothing, so existing workflows keep their step numbering (#181, first part).
+- `DurableContext::wait_first`: wait for the first of several workflows to
+  finish, recorded as `DBOS.waitFirst` with the winner's id. It returns the
+  winner's index, rejects an empty list and a workflow named twice before
+  taking a position, and breaks a tie by the order the handles were given in
+  (#154).
+- `WorkflowStatus` and `StepInfo` implement `Serialize` and `Deserialize`.
 - `PostgresProvider::listen_notify(false)` runs a provider without
   `LISTEN`/`NOTIFY`, for a database or pooler that does not support it. The
   provider holds no listening connection, sends no notifications and polls
