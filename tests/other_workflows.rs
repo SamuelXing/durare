@@ -32,8 +32,21 @@ async fn names(engine: &DurableEngine, id: &str) -> Result<Vec<String>> {
 }
 
 #[tokio::test]
-async fn status_and_listings_replay_what_they_first_saw() -> Result<()> {
-    let provider: Arc<dyn StateProvider> = Arc::new(InMemoryProvider::new());
+async fn memory_status_and_listings_replay_what_they_first_saw() -> Result<()> {
+    status_and_listings(Arc::new(InMemoryProvider::new())).await
+}
+
+/// The recorded rows go through a SQL provider's serializer and back.
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn sqlite_status_and_listings_replay_what_they_first_saw() -> Result<()> {
+    let (url, path) = common::temp_db_url("other_workflows");
+    status_and_listings(Arc::new(durare::SqliteProvider::connect(&url).await?)).await?;
+    common::remove_sqlite_files(&path);
+    Ok(())
+}
+
+async fn status_and_listings(provider: Arc<dyn StateProvider>) -> Result<()> {
     // Encoded as exists, listed, steps: `run_body` returns an integer.
     let engine = common::run_body(&provider, "observer", "run", |ctx| async move {
         let only = ListFilter {
@@ -68,6 +81,19 @@ async fn status_and_listings_replay_what_they_first_saw() -> Result<()> {
     assert_eq!(replayed, 0, "replayed from the record");
     let asked_again: i64 = fork(&engine, "run", 0).await?;
     assert_eq!(asked_again, 111, "exists, one listed, one step");
+    // What was recorded once the target existed is its whole row.
+    let forked = engine
+        .list_workflows(&ListFilter {
+            name: vec!["observer".to_owned()],
+            sort_desc: true,
+            limit: Some(1),
+            ..Default::default()
+        })
+        .await?;
+    let recorded = engine.get_workflow_steps(&forked[0].id).await?;
+    let status: durare::WorkflowStatus =
+        serde_json::from_value(recorded[0].output.clone().expect("a status"))?;
+    assert_eq!((status.id.as_str(), status.name.as_str()), ("target", "wf"));
     engine.shutdown(Duration::from_secs(5)).await
 }
 
@@ -143,6 +169,41 @@ async fn a_failed_result_is_recorded_and_replays() -> Result<()> {
     engine.delete_workflows(&[child], false).await?;
     assert!(fork::<bool>(&engine, "failing", 3).await?);
     engine.shutdown(Duration::from_secs(5)).await
+}
+
+/// A cancelled workflow's result is its cancellation, recorded as the awaiting
+/// workflow's own failure: the awaiting workflow is not cancelled by it.
+#[tokio::test]
+async fn a_cancelled_result_fails_the_waiter_without_cancelling_it() -> Result<()> {
+    let mut engine = DurableEngine::new(Arc::new(InMemoryProvider::new())).await?;
+    engine.register("child", |ctx: DurableContext, (): ()| async move {
+        ctx.sleep(Duration::from_secs(600)).await?;
+        Ok(1_i64)
+    });
+    engine.register("parent", |ctx: DurableContext, (): ()| async move {
+        let child = ctx
+            .start_workflow::<_, i64>("child", (), WorkflowOptions::with_id("sleeper"))
+            .await?;
+        ctx.get_result(&child).await
+    });
+    let parent = engine
+        .start::<_, i64>("parent", (), WorkflowOptions::with_id("waiter"))
+        .await?;
+    while engine.get_workflow_steps("waiter").await?.is_empty() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    engine.cancel_workflow("sleeper").await?;
+    let outcome = parent.result().await;
+    assert!(
+        matches!(&outcome, Err(Error::Cancelled(id)) if id == "sleeper"),
+        "{outcome:?}"
+    );
+    let waiter = engine.retrieve_workflow::<i64>("waiter").await?;
+    assert_eq!(waiter.get_status().await?.status, durare::STATUS_ERROR);
+    let steps = engine.get_workflow_steps("waiter").await?;
+    assert_eq!(steps[1].name, "DBOS.getResult");
+    assert!(steps[1].error.is_some(), "the cancellation is the record");
+    Ok(())
 }
 
 /// Refused before a position is taken: a race over nothing, a workflow named

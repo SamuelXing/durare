@@ -2731,14 +2731,23 @@ impl DurableContext {
         PendingStep::new(position, async move {
             let output: Value = self
                 .observation_at(seq, "DBOS.getResult", || async {
-                    let id = self.first_finished(&awaited).await?;
-                    let row = self
-                        .execution
-                        .storage(self.provider.get_workflow_status(&id).await)?
-                        .ok_or_else(|| Error::nonexistent_workflow(&id))?;
+                    // The wait reads no payloads, so the outcome is a second
+                    // read, and the workflow may have been resumed in between:
+                    // a row that is running again is waited for again, not
+                    // read as a result.
+                    let finished = loop {
+                        let id = self.first_finished(&awaited).await?;
+                        let row = self
+                            .execution
+                            .storage(self.provider.get_workflow_status(&id).await)?
+                            .ok_or_else(|| Error::nonexistent_workflow(&id))?;
+                        if crate::provider::is_terminal(&row.status) {
+                            break row;
+                        }
+                    };
                     // An error record that cannot be read is a storage failure.
                     self.execution
-                        .storage(crate::handle::terminal_outcome(row))?
+                        .storage(crate::handle::terminal_outcome(finished))?
                 })
                 .await?;
             Ok(serde_json::from_value(output)?)
@@ -2832,7 +2841,9 @@ impl DurableContext {
     /// # Errors
     ///
     /// [`Error::QueryTimeout`] when the listing runs past the provider's
-    /// observability timeout, recorded and replayed like any other outcome.
+    /// observability timeout. Like any outcome of this call it is recorded: a
+    /// listing that timed out once fails at this position on every replay,
+    /// however fast the database has become since. Narrow the filter.
     pub fn list_workflows(
         &self,
         filter: &crate::provider::ListFilter,
