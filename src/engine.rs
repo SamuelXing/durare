@@ -5,8 +5,8 @@ use crate::provider::{
     is_terminal, CancelOptions, DequeueRequest, ForkParams, ListFilter, RecoveryClaim,
     RecoveryClaimRequest, StateProvider, StepAggregate, StepAggregateQuery, StepInfo,
     StepListOptions, VersionInfo, WorkflowAggregate, WorkflowAggregateQuery, WorkflowStatus,
-    STATUS_CANCELLED, STATUS_DELAYED, STATUS_ENQUEUED, STATUS_ERROR,
-    STATUS_MAX_RECOVERY_ATTEMPTS_EXCEEDED, STATUS_PENDING, STATUS_SUCCESS,
+    STATUS_CANCELLED, STATUS_DELAYED, STATUS_ENQUEUED, STATUS_ERROR, STATUS_PENDING,
+    STATUS_SUCCESS,
 };
 use crate::queue::WorkflowQueue;
 use crate::replay::{History, ReplayReport, Verification};
@@ -4189,20 +4189,8 @@ async fn adopt_recorded_outcome(
                     "ERROR"
                 },
             );
-            return match status.status.as_str() {
-                STATUS_SUCCESS => Ok(status.output.unwrap_or(Value::Null)),
-                STATUS_CANCELLED => Err(Error::Cancelled(id.to_string())),
-                STATUS_MAX_RECOVERY_ATTEMPTS_EXCEEDED => {
-                    Err(Error::MaxRecoveryAttemptsExceeded(id.to_string()))
-                }
-                _ => Err(crate::recorded_error::try_from_parts(
-                    status
-                        .error
-                        .unwrap_or_else(|| "workflow failed".to_string()),
-                    status.error_info,
-                )
-                .map_err(crate::execution::observation_error)?),
-            };
+            return crate::handle::terminal_outcome(status)
+                .map_err(crate::execution::observation_error)?;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }

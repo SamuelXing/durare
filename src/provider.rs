@@ -557,12 +557,17 @@ where
     }))
 }
 
+/// The statuses [`is_terminal`] accepts.
+pub(crate) const TERMINAL_STATUSES: [&str; 4] = [
+    STATUS_SUCCESS,
+    STATUS_ERROR,
+    STATUS_CANCELLED,
+    STATUS_MAX_RECOVERY_ATTEMPTS_EXCEEDED,
+];
+
 /// `true` if `status` is terminal (no further execution will occur).
 pub fn is_terminal(status: &str) -> bool {
-    matches!(
-        status,
-        STATUS_SUCCESS | STATUS_ERROR | STATUS_CANCELLED | STATUS_MAX_RECOVERY_ATTEMPTS_EXCEEDED
-    )
+    TERMINAL_STATUSES.contains(&status)
 }
 
 /// A persisted workflow instance.
@@ -570,7 +575,12 @@ pub fn is_terminal(status: &str) -> bool {
 /// Carries everything the engine, queues, and management APIs need. Fields for
 /// features that are not implemented yet are present anyway so the storage
 /// schema stays stable as those features land.
-#[derive(Clone, Debug)]
+///
+/// Its serialized form is persisted: a workflow that reads another's status
+/// records it in its own history. A field added later must be an `Option` or
+/// carry `#[serde(default)]`, and none may be renamed, or the records already
+/// written stop replaying.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WorkflowStatus {
     /// Unique workflow id (the `workflow_uuid` primary key).
     pub id: String,
@@ -1153,7 +1163,10 @@ impl Default for StepListOptions {
 /// Materialized from an `operation_outputs` row by
 /// [`StateProvider::get_workflow_steps`]; durable steps, sleeps, sends, and
 /// child-workflow invocations all surface here, ordered by [`step_id`](Self::step_id).
-#[derive(Clone, Debug)]
+///
+/// Its serialized form is persisted, under the same rule as
+/// [`WorkflowStatus`]'s.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StepInfo {
     /// Sequence index of the operation within the workflow (its `function_id`).
     pub step_id: i32,
