@@ -3,11 +3,9 @@
 use durare::{Result, StateProvider};
 mod common;
 
-/// The newest migration this build embeds. SQLite ends one short: 130
-/// rewrites a SQL function, which it does not have. Versions 48 to 99 are
-/// unused.
-const PG_LATEST: i64 = 130;
-const SQLITE_LATEST: i64 = 129;
+/// The newest migration this build embeds, the same on both dialects.
+/// Versions 48 to 99 are unused.
+const LATEST: i64 = 136;
 
 /// The tables migrations 100 to 104 add `application_name` to.
 const APPLICATION_NAME_TABLES: [&str; 5] = [
@@ -23,13 +21,15 @@ const APPLICATION_NAME_TABLES: [&str; 5] = [
 /// each index they create that none of them drops. Several migrations here
 /// skip building an index a later one removes, which is only right if the
 /// result is this set. SQLite has all but the GIN index on `attributes`.
-const INDEXES: [&str; 25] = [
+const INDEXES: [&str; 27] = [
     "idx_application_versions_owner_timestamp",
     "idx_application_versions_timestamp",
+    "idx_external_objects_store_created_at",
     "idx_operation_outputs_completed_at_function_name_v2",
     "idx_operation_outputs_retention",
     "idx_workflow_input_retention",
     "idx_workflow_output_retention",
+    "idx_workflow_status_archive_pending",
     "idx_workflow_status_attributes",
     "idx_workflow_status_completed_at",
     "idx_workflow_status_deadline_v2",
@@ -51,11 +51,14 @@ const INDEXES: [&str; 25] = [
     "workflow_status_created_at_index",
 ];
 
-/// The columns migrations 110 to 126 add, as `table.column`.
-const PEER_COLUMNS: [&str; 4] = [
+/// The columns migrations 110 to 136 add to existing tables, as
+/// `table.column`.
+const PEER_COLUMNS: [&str; 6] = [
     "notifications.consumed_by_function_id",
     "operation_outputs.retention_timestamp",
+    "workflow_status.archive_pending",
     "workflow_status.creator_xid",
+    "workflow_status.result_waiter_ids",
     "workflow_status.suspend_key",
 ];
 
@@ -93,7 +96,7 @@ async fn pg_schema_version_lives_in_the_shared_ledger() -> Result<()> {
         }
 
         // One row, at the newest version; sqlx's ledger is no longer written.
-        assert_eq!(ledger_rows(&pool).await?, vec![PG_LATEST]);
+        assert_eq!(ledger_rows(&pool).await?, vec![LATEST]);
         let legacy: bool =
             sqlx::query_scalar("SELECT to_regclass('dbos._sqlx_migrations') IS NOT NULL")
                 .fetch_one(&pool)
@@ -194,13 +197,32 @@ async fn pg_schema_version_lives_in_the_shared_ledger() -> Result<()> {
                 ("unclaimed".to_owned(), None)
             ]
         );
+        // The function leaves the timestamps to the columns' defaults, which
+        // 132 and 133 moved to the time of the statement.
+        let defaults: Vec<String> = sqlx::query_scalar(
+            "SELECT column_default FROM information_schema.columns
+             WHERE table_schema = 'dbos'
+               AND (table_name, column_name) IN (('workflow_status', 'created_at'),
+                    ('workflow_status', 'updated_at'), ('workflow_input', 'retention_timestamp'))",
+        )
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(defaults.len(), 3);
+        assert!(
+            defaults.iter().all(|d| d.contains("clock_timestamp")),
+            "{defaults:?}"
+        );
+        let inputs: i64 = sqlx::query_scalar("SELECT count(*) FROM dbos.workflow_input")
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(inputs, 2, "each enqueue stored its input");
         sqlx::query("DELETE FROM dbos.workflow_status")
             .execute(&pool)
             .await?;
 
         // A second initialisation changes nothing.
         provider.init().await?;
-        assert_eq!(ledger_rows(&pool).await?, vec![PG_LATEST]);
+        assert_eq!(ledger_rows(&pool).await?, vec![LATEST]);
 
         // A database behind this binary is reported, then caught up: undo
         // migrations 40 to 42 (43 left nothing to undo) and roll the ledger
@@ -217,7 +239,7 @@ async fn pg_schema_version_lives_in_the_shared_ledger() -> Result<()> {
         let behind = provider.ping().await.expect_err("schema at 38");
         assert!(behind.to_string().contains("behind"), "{behind}");
         provider.init().await?;
-        assert_eq!(ledger_rows(&pool).await?, vec![PG_LATEST]);
+        assert_eq!(ledger_rows(&pool).await?, vec![LATEST]);
         let attributes: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM information_schema.columns
              WHERE table_schema = 'dbos' AND table_name = 'workflow_status'
@@ -262,13 +284,13 @@ async fn pg_schema_version_lives_in_the_shared_ledger() -> Result<()> {
         sqlx::raw_sql(&format!(
             "DROP TABLE dbos.dbos_migrations;
              CREATE TABLE dbos._sqlx_migrations (version BIGINT PRIMARY KEY, success BOOLEAN NOT NULL);
-             INSERT INTO dbos._sqlx_migrations VALUES ({PG_LATEST}, TRUE)"
+             INSERT INTO dbos._sqlx_migrations VALUES ({LATEST}, TRUE)"
         ))
         .execute(&pool)
         .await?;
         provider.ping().await?;
         provider.init().await?;
-        assert_eq!(ledger_rows(&pool).await?, vec![PG_LATEST]);
+        assert_eq!(ledger_rows(&pool).await?, vec![LATEST]);
         let legacy: bool =
             sqlx::query_scalar("SELECT to_regclass('dbos._sqlx_migrations') IS NOT NULL")
                 .fetch_one(&pool)
@@ -304,7 +326,7 @@ async fn sqlite_schema_version_lives_in_the_shared_ledger() -> Result<()> {
             .fetch_all(pool)
             .await
     }
-    assert_eq!(ledger_rows(&pool).await?, vec![SQLITE_LATEST]);
+    assert_eq!(ledger_rows(&pool).await?, vec![LATEST]);
     // Migrations 45 to 47, then 117 and 118, leave exactly one partition
     // dequeue index.
     let partition_indexes: Vec<String> = sqlx::query_scalar(
@@ -380,7 +402,7 @@ async fn sqlite_schema_version_lives_in_the_shared_ledger() -> Result<()> {
     .execute(&behind)
     .await?;
     SqliteProvider::from_pool(behind.clone()).init().await?;
-    assert_eq!(ledger_rows(&behind).await?, vec![SQLITE_LATEST]);
+    assert_eq!(ledger_rows(&behind).await?, vec![LATEST]);
     // Migration 112 rebuilds the step table; its rows come along, stamped.
     let kept: Vec<String> = sqlx::query_scalar(
         "SELECT workflow_uuid FROM operation_outputs WHERE retention_timestamp > 0",
@@ -401,12 +423,12 @@ async fn sqlite_schema_version_lives_in_the_shared_ledger() -> Result<()> {
     sqlx::raw_sql(&format!(
         "DROP TABLE dbos_migrations;
          CREATE TABLE _sqlx_migrations (version BIGINT PRIMARY KEY, success BOOLEAN NOT NULL);
-         INSERT INTO _sqlx_migrations VALUES ({SQLITE_LATEST}, 1)"
+         INSERT INTO _sqlx_migrations VALUES ({LATEST}, 1)"
     ))
     .execute(&pool)
     .await?;
     provider.init().await?;
-    assert_eq!(ledger_rows(&pool).await?, vec![SQLITE_LATEST]);
+    assert_eq!(ledger_rows(&pool).await?, vec![LATEST]);
 
     // Tables with no ledger at all are refused rather than re-created.
     sqlx::raw_sql("DROP TABLE dbos_migrations; DROP TABLE _sqlx_migrations")

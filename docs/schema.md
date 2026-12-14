@@ -4,7 +4,7 @@ DBOS keeps all of its durable state in the database (Postgres, or SQLite for
 local use). If a process dies partway through a workflow, everything needed to
 resume it lives in these tables, so it's worth knowing how they fit together.
 
-There are twelve tables, built up over the migrations in
+There are thirteen tables, twelve of which durare uses, built up over the migrations in
 [`migrations/`](../migrations), which run from 1 to 47 and then from 100 on.
 Versions from 100 on are shared: every DBOS SDK defines the same migration at
 the same version. The layout matches the Go and Python SDKs
@@ -353,11 +353,36 @@ Most of them are for those SDKs' benefit and change nothing durare does:
   `send_message()` (130) also wakes a `SUSPENDED` receiver.
 - A few versions do no work. 122 builds an index that 129 drops, so durare
   skips it as it skips 45. On SQLite, 111 is skipped because 112 rebuilds the
-  table, and 105 and 113 because they rewrite a SQL function it does not have.
+  table, and 105, 113 and 130 because they rewrite a SQL function it does not
+  have.
   The resulting indexes are the same as the reference SDKs'.
 
 Applying them pauses the engine on a database that already holds data; the
 changelog entry for these migrations says for how long and what to do.
+
+Migrations 131 to 136 follow the reference SDKs again. None of them changes
+what durare does today:
+
+- `external_objects` (131) is reserved for large payloads a reference SDK
+  keeps in an object store, so that its garbage collection can find the ones
+  whose workflow is gone. durare neither writes nor reads it, and leaves its
+  rows alone when it deletes a workflow or resets the database: the objects
+  behind them belong to the SDK that stored them.
+- `enqueue_workflow()` (132) no longer stamps the timestamps itself.
+  `workflow_status.created_at` and `updated_at` default to the database's
+  clock at the moment of the insert, and so does
+  `workflow_input.retention_timestamp` (133), so queue order follows the order
+  in which enqueues acquired their locks. durare's own inserts into
+  `workflow_status` pass their timestamps and are unaffected.
+- `workflow_status.archive_pending` and its index (134, 135) mark a finished
+  workflow that an application's archiver has yet to export. durare does not
+  set, clear or read the mark yet.
+- `workflow_status.result_waiter_ids` (136) names the workflows suspended on
+  this one's result. durare does not write or read it yet, so it does not wake
+  a peer's workflow that is suspended on a run durare finishes.
+
+On SQLite, 132 and 133 do nothing: there is no SQL function to rewrite, and
+the defaults are unchanged. Both dialects end at the same version.
 
 **`application_name`** (migrations 100 to 107) lets several applications share
 one system database. Five tables carry it: `workflow_status`, `queues`,

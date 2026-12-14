@@ -8,6 +8,20 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Migrations 131 to 136, which bring the system schema level with the Go SDK
+  again. This is schema only: the `external_objects` table, the
+  `enqueue_workflow()` SQL function as the reference SDKs now define it,
+  database-clock defaults for the `workflow_status` timestamps and
+  `workflow_input.retention_timestamp`, and two `workflow_status` columns
+  durare does not use yet, `archive_pending` (with its index) and
+  `result_waiter_ids`. SQLite gains a placeholder at 130, so both dialects now
+  end at the same version.
+
+  **Upgrade note.** Far lighter than 110 to 130: nothing is rewritten or
+  copied on either database. On Postgres the migration holds its locks on the
+  system tables for one scan of `workflow_status`, to build a partial index
+  that comes out empty (#290, #286).
+
 - Recorded calls a workflow makes about other workflows, on `DurableContext`:
   `get_workflow_status`, `get_result` and `get_workflow_result`,
   `list_workflows` and `list_workflow_steps`. Each takes a position and
