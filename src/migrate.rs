@@ -14,9 +14,11 @@
 use crate::error::{Error, Result};
 use sqlx::migrate::{Migration, Migrator};
 
-/// The tables that hold the system's state, in the order writers take them:
-/// every table the migrations create but the ledger. A table a newer peer has
-/// added is not here, so nothing this binary does by this list touches it.
+/// The tables durare reads or writes, in the order writers take them. Two
+/// kinds of table are left out, so nothing this binary does by this list
+/// touches them: one a newer peer has added, and `external_objects`
+/// (migration 131), whose rows are the only pointers to objects in another
+/// SDK's store and are that SDK's to remove.
 pub(crate) const SYSTEM_TABLES: [&str; 12] = [
     "workflow_status",
     "operation_outputs",
