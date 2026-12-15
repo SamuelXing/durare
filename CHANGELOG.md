@@ -32,6 +32,26 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   awaited workflow's output or its error. `WorkflowHandle::get_status` and
   `::result` are unchanged: they still read the current state and record
   nothing, so existing workflows keep their step numbering (#181, first part).
+- Recorded calls a workflow makes to change other workflows, on
+  `DurableContext`: `cancel_workflow` and `cancel_workflows_with_options`,
+  `resume_workflow` and `resume_workflow_on`, `fork_workflow`,
+  `delete_workflows`, `set_workflow_delay` and `set_workflow_delay_until`.
+  Each takes a position and is recorded under the name the reference SDKs use
+  (`DBOS.cancelWorkflow`, `DBOS.resumeWorkflow`, `DBOS.forkWorkflow`,
+  `DBOS.deleteWorkflow`, `DBOS.setWorkflowDelay`). On the built-in providers
+  the change and its record commit in one transaction, so a recovery makes no
+  second fork and does not cancel a workflow that was resumed in between. A
+  fork made without an id is named after the calling workflow and the step.
+  A missing workflow to resume or fork, and a fork id already taken, are
+  recorded as the step's error.
+  A workflow cannot cancel, resume or delete itself, nor reach itself through
+  an ancestor's children: the first is refused before a position is taken,
+  the second is recorded as the step's error with nothing changed. The same
+  methods on a captured engine or client still work and still record nothing
+  (#181, second part).
+- `StateProvider::manage_from_workflow` and `ManagementCall`, the storage
+  method behind those calls. It has a default that writes and then records;
+  a custom provider overrides it to make the two atomic.
 - `DurableContext::wait_first`: wait for the first of several workflows to
   finish, recorded as `DBOS.waitFirst` with the winner's id. It returns the
   winner's index, rejects an empty list and a workflow named twice before
@@ -190,6 +210,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Forking onto an id that is already a workflow fails with
+  `ErrorCode::WorkflowTargetConflict` and leaves that workflow as it is, on
+  every provider. The SQL providers used to return the database's unique
+  violation, and the in-memory provider replaced the existing workflow.
 - Listings made through the engine or `Client` on Postgres now fail with
   `Error::QueryTimeout` after 30 seconds instead of running to the end. Raise
   or disable the limit with `PostgresProvider::observability_query_timeout`

@@ -248,12 +248,12 @@ pub use memory::InMemoryProvider;
 pub use postgres::PostgresProvider;
 pub use provider::{
     is_terminal, CancelOptions, ChangeWait, ChangeWatch, ChildInsert, DebounceOutcome,
-    DebounceRequest, DequeueRequest, ExportedWorkflow, ForkParams, ListFilter, NotificationInfo,
-    NotificationInsert, ProviderIdentity, RecordedStep, RecoveryClaim, RecoveryClaimRequest,
-    StateProvider, StepAggregate, StepAggregateQuery, StepInfo, StepListOptions, StepOutcome,
-    VersionInfo, WorkflowAggregate, WorkflowAggregateQuery, WorkflowStatus, STATUS_CANCELLED,
-    STATUS_DELAYED, STATUS_ENQUEUED, STATUS_ERROR, STATUS_MAX_RECOVERY_ATTEMPTS_EXCEEDED,
-    STATUS_PENDING, STATUS_SUCCESS, STATUS_SUSPENDED,
+    DebounceRequest, DequeueRequest, ExportedWorkflow, ForkParams, ListFilter, ManagementCall,
+    NotificationInfo, NotificationInsert, ProviderIdentity, RecordedStep, RecoveryClaim,
+    RecoveryClaimRequest, StateProvider, StepAggregate, StepAggregateQuery, StepInfo,
+    StepListOptions, StepOutcome, VersionInfo, WorkflowAggregate, WorkflowAggregateQuery,
+    WorkflowStatus, STATUS_CANCELLED, STATUS_DELAYED, STATUS_ENQUEUED, STATUS_ERROR,
+    STATUS_MAX_RECOVERY_ATTEMPTS_EXCEEDED, STATUS_PENDING, STATUS_SUCCESS, STATUS_SUSPENDED,
 };
 pub use queue::{RateLimiter, WorkflowQueue};
 pub use replay::{Divergence, ReplayReport};

@@ -2,7 +2,8 @@ use crate::engine::{Runtime, WorkflowOptions};
 use crate::error::{panic_message, Error, ErrorCode, Result};
 use crate::handle::WorkflowHandle;
 use crate::provider::{
-    ChangeWait, NotificationInsert, StateProvider, StepOutcome, WorkflowStatus, STATUS_CANCELLED,
+    CancelOptions, ChangeWait, ManagementCall, NotificationInsert, StateProvider, StepOutcome,
+    WorkflowStatus, STATUS_CANCELLED,
 };
 use crate::replay::{Divergence, Verification};
 use crate::tx::{TransactionOptions, Tx, TxBody};
@@ -2873,6 +2874,314 @@ impl DurableContext {
                 crate::provider::observing(self.provider.get_workflow_steps(&workflow_id)).await,
             )
         })
+    }
+
+    /// Refuses a call that would cancel, resume or delete the workflow making
+    /// it: none of them leaves this execution something it can record.
+    fn refuse_own(&self, verb: &str, ids: &[String]) -> Option<Error> {
+        ids.contains(&self.workflow_id)
+            .then(|| Error::app(format!("a workflow cannot {verb} itself")))
+    }
+
+    /// The nearest ancestor of this workflow among `ids`, if any: the one a
+    /// cascade from `ids` would reach this workflow through. Parent links are
+    /// written once, so the answer cannot change under the walk.
+    async fn ancestor_among(&self, ids: &[String]) -> Result<Option<String>> {
+        let mut at = self.workflow_id.clone();
+        let mut walked = std::collections::HashSet::new();
+        while walked.insert(at.clone()) {
+            let filter = crate::provider::ListFilter {
+                workflow_ids: vec![at],
+                load_input: false,
+                load_output: false,
+                ..Default::default()
+            };
+            let row = self
+                .execution
+                .storage(self.provider.list_workflows(&filter).await)?
+                .pop();
+            match row.and_then(|row| row.parent_workflow_id) {
+                Some(parent) if ids.contains(&parent) => return Ok(Some(parent)),
+                Some(parent) => at = parent,
+                None => break,
+            }
+        }
+        Ok(None)
+    }
+
+    /// Claim a position for the change `call` builds from it, recorded under
+    /// the reserved `name`, and hand what the step recorded to `read`. The
+    /// change and its record commit together, so a recovery returns the
+    /// record and changes nothing again.
+    fn managed<'a, T: 'a>(
+        &'a self,
+        name: &'static str,
+        call: impl FnOnce(i32) -> ManagementCall + Send + 'a,
+        read: impl FnOnce(Value) -> Result<T> + Send + 'a,
+    ) -> PendingStep<'a, T> {
+        let position = claim!(self, name);
+        let seq = position.seq();
+        PendingStep::new(position, async move {
+            read(self.management_at(seq, name, call(seq)).await?)
+        })
+    }
+
+    /// [`managed`](Self::managed) at a position already claimed.
+    async fn management_at(&self, seq: i32, name: &str, call: ManagementCall) -> Result<Value> {
+        if let Some(recorded) = self.replay_or_guard::<Value>(seq, name).await? {
+            return Ok(recorded);
+        }
+        // A cascade that reaches this workflow would leave it nothing to
+        // record the step in.
+        let cascade = match &call {
+            ManagementCall::Cancel { ids, options } if options.cancel_children => {
+                Some((ids, "cancel"))
+            }
+            ManagementCall::Delete {
+                ids,
+                delete_children: true,
+            } => Some((ids, "delete")),
+            _ => None,
+        };
+        let mut refused = None;
+        if let Some((ids, verb)) = cascade {
+            if let Some(root) = self.ancestor_among(ids).await? {
+                refused = Some(format!(
+                    "to {verb} `{root}` with its children would {verb} it"
+                ));
+            }
+        }
+        if let ManagementCall::Fork { params, .. } = &call {
+            // The fork would copy this very step, unfinished, as its own.
+            if params.original_id == self.workflow_id && params.start_step > seq {
+                refused = Some(format!(
+                    "it cannot fork itself from step {}, past this one",
+                    params.start_step
+                ));
+            }
+        }
+        if let Some(why) = refused {
+            let refusal = Error::app(format!("workflow `{}`: {why}", self.workflow_id));
+            return self.record_failure(seq, name, refusal, None).await;
+        }
+        let made = self.execution.storage(
+            self.provider
+                .manage_from_workflow(&self.workflow_id, seq, name, &call)
+                .await,
+        );
+        match made {
+            // What the database answered, with nothing changed: the answer is
+            // this step's record.
+            Err(answer)
+                if matches!(
+                    answer.code(),
+                    ErrorCode::NonExistentWorkflow | ErrorCode::WorkflowTargetConflict
+                ) =>
+            {
+                self.record_failure(seq, name, answer, None).await
+            }
+            made => made,
+        }
+    }
+
+    /// Cancel workflow `id`, as
+    /// [`DurableEngine::cancel_workflow`](crate::DurableEngine::cancel_workflow)
+    /// does. Recorded as a `DBOS.cancelWorkflow` step that commits with the
+    /// cancellation: a recovery does not cancel again, so a workflow resumed
+    /// since stays resumed.
+    ///
+    /// ```no_run
+    /// # use durare::{DurableContext, Result, WorkflowOptions};
+    /// # async fn demo(ctx: DurableContext) -> Result<()> {
+    /// let slow = ctx.start_workflow::<_, ()>("export", (), WorkflowOptions::default()).await?;
+    /// ctx.cancel_workflow(slow.id()).await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// An application error, before any position is taken, when `id` is this
+    /// workflow: return an error from the body to stop it instead. A workflow
+    /// that does not exist or has finished is left alone without an error.
+    pub fn cancel_workflow(&self, id: &str) -> PendingStep<'_, ()> {
+        self.cancel_workflows_with_options(&[id.to_owned()], CancelOptions::default())
+    }
+
+    /// Cancel `ids`, and with
+    /// [`cancel_children`](CancelOptions::cancel_children) every descendant
+    /// of theirs, in one recorded `DBOS.cancelWorkflow` step. See
+    /// [`cancel_workflow`](Self::cancel_workflow).
+    ///
+    /// # Errors
+    ///
+    /// An application error, before any position is taken, when `ids` names
+    /// this workflow. With `cancel_children`, an application error when one
+    /// of `ids` is an ancestor of this workflow: nothing is cancelled, and
+    /// the refusal is recorded and replayed.
+    pub fn cancel_workflows_with_options(
+        &self,
+        ids: &[String],
+        options: CancelOptions,
+    ) -> PendingStep<'_, ()> {
+        if let Some(refusal) = self.refuse_own("cancel", ids) {
+            return PendingStep::failed(refusal);
+        }
+        let call = ManagementCall::Cancel {
+            ids: ids.to_vec(),
+            options,
+        };
+        self.managed("DBOS.cancelWorkflow", move |_| call, |_| Ok(()))
+    }
+
+    /// Resume workflow `id` onto the internal queue, as
+    /// [`DurableEngine::resume_workflow`](crate::DurableEngine::resume_workflow)
+    /// does, and return a handle to it. Recorded as a `DBOS.resumeWorkflow`
+    /// step that commits with the change: a recovery does not resume again,
+    /// so a workflow cancelled since stays cancelled. Read the resumed
+    /// workflow's outcome with [`get_result`](Self::get_result).
+    ///
+    /// # Errors
+    ///
+    /// An application error, before any position is taken, when `id` is this
+    /// workflow. [`Error::NonExistentWorkflow`] when no such workflow existed
+    /// at the first execution; that, too, is recorded and replayed.
+    pub fn resume_workflow<'a, O: Send + 'a>(
+        &'a self,
+        id: &str,
+    ) -> PendingStep<'a, WorkflowHandle<O>> {
+        self.resume_workflow_on(id, crate::engine::INTERNAL_QUEUE)
+    }
+
+    /// Like [`resume_workflow`](Self::resume_workflow), onto `queue`.
+    pub fn resume_workflow_on<'a, O: Send + 'a>(
+        &'a self,
+        id: &str,
+        queue: &str,
+    ) -> PendingStep<'a, WorkflowHandle<O>> {
+        let id = id.to_owned();
+        if let Some(refusal) = self.refuse_own("resume", std::slice::from_ref(&id)) {
+            return PendingStep::failed(refusal);
+        }
+        let call = ManagementCall::Resume {
+            ids: vec![id.clone()],
+            queue: queue.to_owned(),
+        };
+        self.managed(
+            "DBOS.resumeWorkflow",
+            move |_| call,
+            move |found| {
+                let found: Vec<String> = serde_json::from_value(found)?;
+                if !found.contains(&id) {
+                    return Err(Error::nonexistent_workflow(&id));
+                }
+                Ok(WorkflowHandle::polling(id, self.provider.clone()))
+            },
+        )
+    }
+
+    /// Fork workflow `original_id` from `start_step`, as
+    /// [`DurableEngine::fork_workflow`](crate::DurableEngine::fork_workflow)
+    /// does, and return a handle to the fork. Recorded as a
+    /// `DBOS.forkWorkflow` step holding the fork's id, committed with the
+    /// fork: a recovery returns the same fork and makes no second one. With
+    /// no [`workflow_id`](WorkflowOptions::workflow_id) in `opts`, the fork's
+    /// id is this workflow's id and the step's position, joined by a hyphen.
+    ///
+    /// # Errors
+    ///
+    /// The engine's argument errors, before any position is taken. Recorded
+    /// and replayed: [`Error::NonExistentWorkflow`] when the original did not
+    /// exist at the first execution,
+    /// [`ErrorCode::WorkflowTargetConflict`] when the fork's id was already a
+    /// workflow, and an application error when this workflow forks itself
+    /// from a step past this one.
+    pub fn fork_workflow<'a, O: Send + 'a>(
+        &'a self,
+        original_id: &str,
+        start_step: i32,
+        opts: WorkflowOptions,
+    ) -> PendingStep<'a, WorkflowHandle<O>> {
+        // No id is drawn here: a replay could not draw a random one again.
+        let (mut params, timeout_ms) =
+            match crate::engine::fork_params(original_id, start_step, opts, String::new()) {
+                Ok(built) => built,
+                Err(refusal) => return PendingStep::failed(refusal),
+            };
+        self.managed(
+            "DBOS.forkWorkflow",
+            move |seq| {
+                if params.new_id.is_empty() {
+                    params.new_id = format!("{}-{}", self.workflow_id, seq);
+                }
+                ManagementCall::Fork { params, timeout_ms }
+            },
+            |fork| {
+                let fork: String = serde_json::from_value(fork)?;
+                Ok(WorkflowHandle::polling(fork, self.provider.clone()))
+            },
+        )
+    }
+
+    /// Delete `ids` with their steps, events and streams, and with
+    /// `delete_children` every descendant of theirs, as
+    /// [`DurableEngine::delete_workflows`](crate::DurableEngine::delete_workflows)
+    /// does. Recorded as a `DBOS.deleteWorkflow` step that commits with the
+    /// deletion: a recovery does not delete a workflow started under one of
+    /// the ids since.
+    ///
+    /// # Errors
+    ///
+    /// An application error, before any position is taken, when `ids` names
+    /// this workflow. With `delete_children`, an application error when one
+    /// of `ids` is an ancestor of this workflow: nothing is deleted, and the
+    /// refusal is recorded and replayed. Ids that do not exist are skipped.
+    pub fn delete_workflows(&self, ids: &[String], delete_children: bool) -> PendingStep<'_, ()> {
+        if let Some(refusal) = self.refuse_own("delete", ids) {
+            return PendingStep::failed(refusal);
+        }
+        let call = ManagementCall::Delete {
+            ids: ids.to_vec(),
+            delete_children,
+        };
+        self.managed("DBOS.deleteWorkflow", move |_| call, |_| Ok(()))
+    }
+
+    /// Make the `DELAYED` workflow `id` due `delay` from now, as
+    /// [`DurableEngine::set_workflow_delay`](crate::DurableEngine::set_workflow_delay)
+    /// does. Recorded as a `DBOS.setWorkflowDelay` step holding whether a
+    /// row changed, committed with the change: a recovery returns the same
+    /// answer and does not push the workflow back a second time.
+    pub fn set_workflow_delay(&self, id: &str, delay: Duration) -> PendingStep<'_, bool> {
+        // Read on the first execution only: a replay returns the record.
+        self.delay_workflow(id, move || {
+            chrono::Utc::now().timestamp_millis() + delay.as_millis() as i64
+        })
+    }
+
+    /// Like [`set_workflow_delay`](Self::set_workflow_delay), due at the
+    /// instant `at`.
+    pub fn set_workflow_delay_until(
+        &self,
+        id: &str,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> PendingStep<'_, bool> {
+        self.delay_workflow(id, move || at.timestamp_millis())
+    }
+
+    fn delay_workflow<'a>(
+        &'a self,
+        id: &str,
+        until_ms: impl FnOnce() -> i64 + Send + 'a,
+    ) -> PendingStep<'a, bool> {
+        let id = id.to_owned();
+        self.managed(
+            "DBOS.setWorkflowDelay",
+            move |_| ManagementCall::SetDelay {
+                id,
+                delay_until_ms: until_ms(),
+            },
+            |changed| Ok(changed == Value::Bool(true)),
+        )
     }
 
     /// A durable wall-clock read. Records the current instant on first execution

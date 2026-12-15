@@ -412,6 +412,17 @@ impl StateProvider for FaultProvider {
     async fn fork_workflow(&self, params: &ForkParams) -> Result<()> {
         self.inner.fork_workflow(params).await
     }
+    async fn manage_from_workflow(
+        &self,
+        workflow_id: &str,
+        seq: i32,
+        step_name: &str,
+        call: &crate::provider::ManagementCall,
+    ) -> Result<Value> {
+        self.inner
+            .manage_from_workflow(workflow_id, seq, step_name, call)
+            .await
+    }
     async fn claim_for_recovery(&self, req: &RecoveryClaimRequest<'_>) -> Result<RecoveryClaim> {
         self.claim_calls.fetch_add(1, Ordering::SeqCst);
         self.claim_started.notify_one();

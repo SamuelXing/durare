@@ -2836,37 +2836,14 @@ impl DurableEngine {
         start_step: i32,
         opts: WorkflowOptions,
     ) -> Result<WorkflowHandle<O>> {
-        if opts.partition_key.is_some() && opts.queue.is_none() {
-            return Err(crate::error::Error::app(
-                "a queue partition key requires a queue name",
-            ));
-        }
-        let timeout_ms = opts
-            .timeout
-            .map(|d| i64::try_from(d.as_millis()))
-            .transpose()
-            .map_err(|_| Error::app("fork timeout exceeds the supported millisecond range"))?;
-        let new_id = opts
-            .workflow_id
-            // An explicit empty id means "assign one for me": fall through to a
-            // fresh id so an empty id is never persisted.
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let (params, timeout_ms) = fork_params(original_id, start_step, opts, random_id())?;
         self.provider
-            .fork_workflow_with_timeout(
-                &ForkParams {
-                    original_id: original_id.to_string(),
-                    new_id: new_id.clone(),
-                    start_step,
-                    // An explicit empty version also means "inherit".
-                    app_version: opts.app_version.filter(|v| !v.is_empty()),
-                    queue_name: opts.queue.unwrap_or_else(|| INTERNAL_QUEUE.to_string()),
-                    partition_key: opts.partition_key,
-                },
-                timeout_ms,
-            )
+            .fork_workflow_with_timeout(&params, timeout_ms)
             .await?;
-        Ok(WorkflowHandle::polling(new_id, self.provider.clone()))
+        Ok(WorkflowHandle::polling(
+            params.new_id,
+            self.provider.clone(),
+        ))
     }
 
     /// Re-dispatch every incomplete workflow of this engine's application
@@ -2916,6 +2893,43 @@ impl DurableEngine {
             .clone();
         recover_pending_workflows(&self.runtime(), executor_ids, &cancel).await
     }
+}
+
+/// A fresh random workflow id.
+pub(crate) fn random_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+/// What a fork with `opts` asks the provider for, and its execution timeout.
+/// The id is `opts.workflow_id`, with an explicit empty id read as none
+/// given, or `default_id`. An explicit empty version likewise means
+/// "inherit".
+pub(crate) fn fork_params(
+    original_id: &str,
+    start_step: i32,
+    opts: WorkflowOptions,
+    default_id: String,
+) -> Result<(ForkParams, Option<i64>)> {
+    if opts.partition_key.is_some() && opts.queue.is_none() {
+        return Err(Error::app("a queue partition key requires a queue name"));
+    }
+    let timeout_ms = opts
+        .timeout
+        .map(|d| i64::try_from(d.as_millis()))
+        .transpose()
+        .map_err(|_| Error::app("fork timeout exceeds the supported millisecond range"))?;
+    let params = ForkParams {
+        original_id: original_id.to_string(),
+        new_id: opts
+            .workflow_id
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_id),
+        start_step,
+        app_version: opts.app_version.filter(|v| !v.is_empty()),
+        queue_name: opts.queue.unwrap_or_else(|| INTERNAL_QUEUE.to_string()),
+        partition_key: opts.partition_key,
+    };
+    Ok((params, timeout_ms))
 }
 
 /// Recover this app version's `PENDING` workflows owned by the given executors

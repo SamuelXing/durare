@@ -185,18 +185,18 @@ impl ChangeWait<'_> {
 /// [`StateProvider::watch_change`]. Resolves once the condition is signalled.
 pub type ChangeWatch = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 
-/// Whether `(workflow_id, seq)` already holds `step_name`'s checkpoint, for the
+/// The outcome `(workflow_id, seq)` already holds under `step_name`, for the
 /// default compositions on [`StateProvider`]; a different name there is a
 /// divergent replay.
-async fn step_already_recorded<P: StateProvider + ?Sized>(
+async fn recorded_step<P: StateProvider + ?Sized>(
     provider: &P,
     workflow_id: &str,
     seq: i32,
     step_name: &str,
-) -> Result<bool> {
+) -> Result<Option<StepOutcome>> {
     match provider.get_step_result(workflow_id, seq).await? {
-        None => Ok(false),
-        Some(step) if step.name == step_name => Ok(true),
+        None => Ok(None),
+        Some(step) if step.name == step_name => Ok(Some(step.outcome)),
         Some(step) => Err(Error::unexpected_step(
             workflow_id,
             seq,
@@ -204,6 +204,18 @@ async fn step_already_recorded<P: StateProvider + ?Sized>(
             step.name,
         )),
     }
+}
+
+/// Whether `(workflow_id, seq)` already holds `step_name`'s checkpoint.
+async fn step_already_recorded<P: StateProvider + ?Sized>(
+    provider: &P,
+    workflow_id: &str,
+    seq: i32,
+    step_name: &str,
+) -> Result<bool> {
+    Ok(recorded_step(provider, workflow_id, seq, step_name)
+        .await?
+        .is_some())
 }
 
 /// The `(function_name, output, error, serialization)` columns of one
@@ -1411,6 +1423,67 @@ pub struct ForkParams {
     pub partition_key: Option<String>,
 }
 
+/// A change a workflow makes to other workflows as one of its own steps, for
+/// [`StateProvider::manage_from_workflow`]. Each variant names the provider
+/// method it follows and the value the step records.
+#[derive(Clone, Debug)]
+pub enum ManagementCall {
+    /// [`cancel_workflows_with_options`](StateProvider::cancel_workflows_with_options).
+    /// Records nothing.
+    Cancel {
+        /// The workflows to cancel.
+        ids: Vec<String>,
+        /// Whether their descendants are cancelled with them.
+        options: CancelOptions,
+    },
+    /// [`resume_workflows`](StateProvider::resume_workflows), then
+    /// [`enqueue_existing`](StateProvider::enqueue_existing) on `queue` for
+    /// each workflow that was resumed. Records the ids that exist, in the
+    /// order given, whether or not they were resumed.
+    Resume {
+        /// The workflows to resume.
+        ids: Vec<String>,
+        /// The queue the resumed workflows go on.
+        queue: String,
+    },
+    /// [`fork_workflow_with_timeout`](StateProvider::fork_workflow_with_timeout).
+    /// Records the fork's id. A missing original and an id already taken are
+    /// errors, with nothing recorded.
+    Fork {
+        /// The fork to make.
+        params: ForkParams,
+        /// The fork's own execution timeout.
+        timeout_ms: Option<i64>,
+    },
+    /// [`delete_workflows`](StateProvider::delete_workflows). Records nothing.
+    Delete {
+        /// The workflows to delete.
+        ids: Vec<String>,
+        /// Whether their descendants are deleted with them.
+        delete_children: bool,
+    },
+    /// [`set_workflow_delay`](StateProvider::set_workflow_delay). Records
+    /// whether a `DELAYED` row was changed.
+    SetDelay {
+        /// The workflow to reschedule.
+        id: String,
+        /// When it becomes due, in epoch milliseconds.
+        delay_until_ms: i64,
+    },
+}
+
+impl ManagementCall {
+    /// What a [`Resume`](Self::Resume) records: those of `ids` that are among
+    /// `existing`, in the order given.
+    pub(crate) fn found(ids: &[String], existing: &[String]) -> Value {
+        ids.iter()
+            .filter(|id| existing.contains(id))
+            .cloned()
+            .map(Value::String)
+            .collect()
+    }
+}
+
 /// One bounce of a debounced workflow: push back the `DELAYED` run holding
 /// `dedup_id` on `queue_name`, if there is one and it is a debounced run of
 /// `workflow_name`, and give it `input`.
@@ -2377,12 +2450,85 @@ pub trait StateProvider: Send + Sync {
             .map(|_| ())
     }
 
+    /// Make `call` as step `(seq, step_name)` of `workflow_id` and return what
+    /// the step recorded: the change and its checkpoint commit together or
+    /// not at all, so a recovery never makes the change twice. A position
+    /// already recorded changes nothing and returns its record; a different
+    /// step name recorded there is
+    /// [`Error::UnexpectedStep`](crate::Error::UnexpectedStep). The
+    /// checkpoint does not refresh the workflow's executor id.
+    ///
+    /// The default composes the non-transactional primitives: a crash between
+    /// the change and its checkpoint repeats the change on recovery. That is
+    /// harmless for every call but a fork, which the default recognises by
+    /// the fork it left behind. The built-in providers override it with one
+    /// transaction.
+    async fn manage_from_workflow(
+        &self,
+        workflow_id: &str,
+        seq: i32,
+        step_name: &str,
+        call: &ManagementCall,
+    ) -> Result<Value> {
+        if let Some(recorded) = recorded_step(self, workflow_id, seq, step_name).await? {
+            return recorded.into_value_result();
+        }
+        let output = match call {
+            ManagementCall::Cancel { ids, options } => {
+                self.cancel_workflows_with_options(ids, *options).await?;
+                Value::Null
+            }
+            ManagementCall::Resume { ids, queue } => {
+                for id in self.resume_workflows(ids).await? {
+                    self.enqueue_existing(&id, queue).await?;
+                }
+                let existing: Vec<String> = self
+                    .list_workflows(&ListFilter {
+                        workflow_ids: ids.clone(),
+                        load_input: false,
+                        load_output: false,
+                        ..Default::default()
+                    })
+                    .await?
+                    .into_iter()
+                    .map(|row| row.id)
+                    .collect();
+                ManagementCall::found(ids, &existing)
+            }
+            ManagementCall::Fork { params, timeout_ms } => {
+                if let Err(error) = self.fork_workflow_with_timeout(params, *timeout_ms).await {
+                    // An attempt that forked and did not get to record it.
+                    let left = self.get_workflow_status(&params.new_id).await?;
+                    if left.and_then(|row| row.forked_from).as_ref() != Some(&params.original_id) {
+                        return Err(error);
+                    }
+                }
+                Value::String(params.new_id.clone())
+            }
+            ManagementCall::Delete {
+                ids,
+                delete_children,
+            } => {
+                self.delete_workflows(ids, *delete_children).await?;
+                Value::Null
+            }
+            ManagementCall::SetDelay { id, delay_until_ms } => {
+                Value::Bool(self.set_workflow_delay(id, *delay_until_ms).await?)
+            }
+        };
+        self.record_step_result(workflow_id, seq, step_name, output, None, None, None)
+            .await?
+            .into_value_result()
+    }
+
     /// Create `params.new_id` as a fork of `params.original_id`: a fresh
     /// `ENQUEUED` workflow on `params.queue_name` with the same
     /// name/input/auth/class/config/app-id, `forked_from = original_id`, and the
     /// original's step checkpoints with `seq < start_step` copied in so
     /// execution resumes from that step. Marks the original `was_forked_from`.
-    /// Errors if the original does not exist.
+    /// Errors if the original does not exist, and with
+    /// [`ErrorCode::WorkflowTargetConflict`](crate::ErrorCode::WorkflowTargetConflict)
+    /// if `params.new_id` is already a workflow, which is left as it is.
     async fn fork_workflow(&self, params: &ForkParams) -> Result<()>;
 
     /// Fork with an independent execution timeout, armed when dequeued.
