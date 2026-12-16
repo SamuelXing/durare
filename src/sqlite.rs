@@ -3,11 +3,11 @@ use crate::provider::{
     col_bool, col_i64, col_str, decode_roles, dedup_or, encode_roles, group_stream_rows,
     holder_outcome, is_terminal, nonexistent_or, queue_partitions_sql, workflow_agg_selects,
     CancelOptions, DebounceOutcome, DebounceRequest, DequeueRequest, ExportedWorkflow, ForkParams,
-    ListFilter, NotificationInfo, NotificationInsert, RecordedColumns, RecordedStep, RecoveryClaim,
-    RecoveryClaimRequest, StateProvider, StepAggregate, StepAggregateQuery, StepInfo,
-    StepListOptions, StepOutcome, VersionInfo, WorkflowAggregate, WorkflowAggregateQuery,
-    WorkflowStatus, EXPORT_STATUS_BIGINT_COLS, EXPORT_STATUS_BOOL_COLS, EXPORT_STATUS_STR_COLS,
-    STATUS_CANCELLED, STATUS_DELAYED, STATUS_ENQUEUED, STATUS_ERROR,
+    ListFilter, ManagementCall, NotificationInfo, NotificationInsert, RecordedColumns,
+    RecordedStep, RecoveryClaim, RecoveryClaimRequest, StateProvider, StepAggregate,
+    StepAggregateQuery, StepInfo, StepListOptions, StepOutcome, VersionInfo, WorkflowAggregate,
+    WorkflowAggregateQuery, WorkflowStatus, EXPORT_STATUS_BIGINT_COLS, EXPORT_STATUS_BOOL_COLS,
+    EXPORT_STATUS_STR_COLS, STATUS_CANCELLED, STATUS_DELAYED, STATUS_ENQUEUED, STATUS_ERROR,
     STATUS_MAX_RECOVERY_ATTEMPTS_EXCEEDED, STATUS_PENDING, STATUS_SUCCESS, STATUS_SUSPENDED,
     STEP_STATUS_EXPR, STREAM_CLOSED_SENTINEL,
 };
@@ -472,21 +472,37 @@ impl SqliteProvider {
     /// and the caller has nothing left to do.
     async fn claim_step<'c>(
         &self,
-        mut tx: sqlx::Transaction<'c, sqlx::Sqlite>,
+        tx: sqlx::Transaction<'c, sqlx::Sqlite>,
         workflow_id: &str,
         seq: i32,
         step_name: &str,
     ) -> Result<Option<sqlx::Transaction<'c, sqlx::Sqlite>>> {
+        Ok(self
+            .claim_step_or_recorded(tx, workflow_id, seq, step_name)
+            .await?
+            .ok())
+    }
+
+    /// [`claim_step`](Self::claim_step), handing back what the rival
+    /// recorded when the position is already held.
+    async fn claim_step_or_recorded<'c>(
+        &self,
+        mut tx: sqlx::Transaction<'c, sqlx::Sqlite>,
+        workflow_id: &str,
+        seq: i32,
+        step_name: &str,
+    ) -> Result<std::result::Result<sqlx::Transaction<'c, sqlx::Sqlite>, Value>> {
         if self
             .checkpoint_null_on(&mut tx, workflow_id, seq, step_name)
             .await?
         {
-            return Ok(Some(tx));
+            return Ok(Ok(tx));
         }
         tx.rollback().await?;
-        self.recorded_output_on(&self.pool, workflow_id, seq, step_name)
+        let recorded = self
+            .recorded_output_on(&self.pool, workflow_id, seq, step_name)
             .await?;
-        Ok(None)
+        Ok(Err(recorded.unwrap_or(Value::Null)))
     }
 
     /// Mirrors the Postgres row lock for symmetry; on SQLite `BEGIN IMMEDIATE`
@@ -834,6 +850,242 @@ async fn record_schema_version(conn: &mut sqlx::SqliteConnection, version: i64) 
         .await?;
     }
     Ok(())
+}
+
+/// The writes a workflow can make to other workflows, on a connection the
+/// caller chooses, so a workflow's call can share the transaction that
+/// checkpoints it.
+impl SqliteProvider {
+    /// [`StateProvider::cancel_workflows_with_options`] on `conn`.
+    async fn cancel_workflows_on(
+        &self,
+        conn: &mut sqlx::SqliteConnection,
+        ids: &[String],
+        options: CancelOptions,
+    ) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let now = Utc::now().timestamp_millis();
+        let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new("");
+        if options.cancel_children {
+            qb.push("WITH RECURSIVE targets AS (SELECT workflow_uuid FROM workflow_status WHERE workflow_uuid IN (");
+            push_bind_list(&mut qb, ids);
+            qb.push(") OR parent_workflow_id IN (");
+            push_bind_list(&mut qb, ids);
+            qb.push(") UNION SELECT w.workflow_uuid FROM workflow_status w JOIN targets t ON w.parent_workflow_id = t.workflow_uuid) ");
+        }
+        qb.push("UPDATE workflow_status SET status = ");
+        qb.push_bind(STATUS_CANCELLED)
+            .push(", completed_at = ")
+            .push_bind(now)
+            .push(", started_at_epoch_ms = NULL, queue_name = NULL, deduplication_id = NULL, updated_at = ")
+            .push_bind(now)
+            .push(" WHERE workflow_uuid IN (");
+        if options.cancel_children {
+            qb.push("SELECT workflow_uuid FROM targets");
+        } else {
+            push_bind_list(&mut qb, ids);
+        }
+        qb.push(") AND status NOT IN (");
+        push_bind_list(&mut qb, &[STATUS_SUCCESS, STATUS_ERROR, STATUS_CANCELLED]);
+        qb.push(")");
+        qb.build().execute(&mut *conn).await?;
+        Ok(())
+    }
+
+    /// [`StateProvider::resume_workflows`] on `conn`.
+    async fn resume_workflows_on(
+        &self,
+        conn: &mut sqlx::SqliteConnection,
+        ids: &[String],
+    ) -> Result<Vec<String>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let now = Utc::now().timestamp_millis();
+        let mut qb: QueryBuilder<Sqlite> =
+            QueryBuilder::new("UPDATE workflow_status SET status = ");
+        qb.push_bind(STATUS_PENDING)
+            .push(", recovery_attempts = 0, workflow_deadline_epoch_ms = NULL, deduplication_id = NULL, started_at_epoch_ms = NULL, completed_at = NULL, updated_at = ")
+            .push_bind(now)
+            .push(" WHERE workflow_uuid IN (");
+        push_bind_list(&mut qb, ids);
+        qb.push(") AND status NOT IN (");
+        push_bind_list(&mut qb, &[STATUS_SUCCESS, STATUS_ERROR]);
+        qb.push(") RETURNING workflow_uuid");
+        let resumed = qb
+            .build_query_scalar::<String>()
+            .fetch_all(&mut *conn)
+            .await?;
+        Ok(resumed)
+    }
+
+    /// [`StateProvider::enqueue_existing`] on `conn`.
+    async fn enqueue_existing_on(
+        &self,
+        conn: &mut sqlx::SqliteConnection,
+        id: &str,
+        queue: &str,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE workflow_status
+             SET status = ?, queue_name = ?, executor_id = '',
+                 started_at_epoch_ms = NULL, updated_at = ?
+             WHERE workflow_uuid = ?",
+        )
+        .bind(STATUS_ENQUEUED)
+        .bind(queue)
+        .bind(Utc::now().timestamp_millis())
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
+        Ok(())
+    }
+
+    /// [`StateProvider::set_workflow_delay`] on `conn`.
+    async fn set_workflow_delay_on(
+        &self,
+        conn: &mut sqlx::SqliteConnection,
+        id: &str,
+        delay_until_ms: i64,
+    ) -> Result<bool> {
+        let res = sqlx::query(
+            "UPDATE workflow_status SET delay_until_epoch_ms = ?, updated_at = ?
+             WHERE workflow_uuid = ? AND status = ?",
+        )
+        .bind(delay_until_ms)
+        .bind(Utc::now().timestamp_millis())
+        .bind(id)
+        .bind(STATUS_DELAYED)
+        .execute(&mut *conn)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// [`StateProvider::delete_workflows`] in the transaction `tx`.
+    async fn delete_workflows_on(
+        &self,
+        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        ids: &[String],
+        delete_children: bool,
+    ) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        // ON DELETE CASCADE removes each workflow's event / stream rows. Steps
+        // and payload rows are deleted by name in the same transaction: neither
+        // has a foreign key.
+        let mut qb: QueryBuilder<Sqlite> = if delete_children {
+            let mut qb = QueryBuilder::new(
+                "WITH RECURSIVE targets AS (
+                     SELECT workflow_uuid FROM workflow_status WHERE workflow_uuid IN (",
+            );
+            push_bind_list(&mut qb, ids);
+            qb.push(
+                ")
+                     UNION
+                     SELECT w.workflow_uuid FROM workflow_status w
+                       JOIN targets t ON w.parent_workflow_id = t.workflow_uuid
+                 )
+                 DELETE FROM workflow_status
+                 WHERE workflow_uuid IN (SELECT workflow_uuid FROM targets)",
+            );
+            qb
+        } else {
+            let mut qb = QueryBuilder::new("DELETE FROM workflow_status WHERE workflow_uuid IN (");
+            push_bind_list(&mut qb, ids);
+            qb.push(")");
+            qb
+        };
+        qb.push(" RETURNING workflow_uuid");
+        let mut gone: Vec<String> = qb.build_query_scalar().fetch_all(&mut **tx).await?;
+        // The ids asked for go too, so a run already gone leaves nothing.
+        gone.extend_from_slice(ids);
+        delete_dependents(tx, &gone).await
+    }
+
+    /// [`StateProvider::fork_workflow_with_timeout`] in the transaction `tx`.
+    async fn fork_workflow_on(
+        &self,
+        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        params: &ForkParams,
+        timeout_ms: Option<i64>,
+    ) -> Result<()> {
+        if timeout_ms.is_some_and(|timeout| timeout < 0) {
+            return Err(crate::error::Error::app("fork timeout cannot be negative"));
+        }
+        let original_id = params.original_id.as_str();
+        let new_id = params.new_id.as_str();
+        let start_step = params.start_step;
+        let now = Utc::now().timestamp_millis();
+
+        let inserted = sqlx::query(concat!(
+            "INSERT INTO workflow_status
+                 (workflow_uuid, status, name, inputs, serialization, executor_id,
+                  application_version, application_id, forked_from, recovery_attempts,
+                  authenticated_user, assumed_role, authenticated_roles,
+                  class_name, config_name, queue_name, queue_partition_key,
+                  attributes, created_at, updated_at, workflow_timeout_ms)
+             SELECT ?, ?, name, ",
+            payload_col!("workflow_input", "inputs"),
+            ", serialization, '',
+                    COALESCE(?, application_version), application_id, ?, 0,
+                    authenticated_user, assumed_role, authenticated_roles,
+                    class_name, config_name, ?, ?, attributes, ?, ?, ?
+             FROM workflow_status WHERE workflow_uuid = ?
+             ON CONFLICT (workflow_uuid) DO NOTHING",
+        ))
+        .bind(new_id)
+        .bind(STATUS_ENQUEUED)
+        // Same normalization as `WorkflowStatus::app_version_opt`: an explicitly
+        // empty override means "unset" and must persist as NULL.
+        .bind(params.app_version.as_deref().filter(|v| !v.is_empty()))
+        .bind(original_id)
+        .bind(&params.queue_name)
+        .bind(params.partition_key.as_deref())
+        .bind(now)
+        .bind(now)
+        .bind(timeout_ms)
+        .bind(original_id)
+        .execute(&mut **tx)
+        .await?;
+        if inserted.rows_affected() == 0 {
+            // Either there was nothing to fork, or the id is taken.
+            let taken: Option<i32> =
+                sqlx::query_scalar("SELECT 1 FROM workflow_status WHERE workflow_uuid = ?")
+                    .bind(new_id)
+                    .fetch_optional(&mut **tx)
+                    .await?;
+            return Err(match taken {
+                Some(_) => Error::workflow_target_conflict(new_id),
+                None => Error::nonexistent_workflow(original_id),
+            });
+        }
+
+        sqlx::query("UPDATE workflow_status SET was_forked_from = TRUE WHERE workflow_uuid = ?")
+            .bind(original_id)
+            .execute(&mut **tx)
+            .await?;
+
+        if start_step > 0 {
+            sqlx::query(
+                "INSERT INTO operation_outputs
+                     (workflow_uuid, function_id, function_name, output, error,
+                      child_workflow_id, serialization)
+                 SELECT ?, function_id, function_name, output, error,
+                        child_workflow_id, serialization
+                 FROM operation_outputs WHERE workflow_uuid = ? AND function_id < ?",
+            )
+            .bind(new_id)
+            .bind(original_id)
+            .bind(start_step)
+            .execute(&mut **tx)
+            .await?;
+        }
+
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -1919,19 +2171,8 @@ impl StateProvider for SqliteProvider {
     }
 
     async fn enqueue_existing(&self, id: &str, queue: &str) -> Result<()> {
-        sqlx::query(
-            "UPDATE workflow_status
-             SET status = ?, queue_name = ?, executor_id = '',
-                 started_at_epoch_ms = NULL, updated_at = ?
-             WHERE workflow_uuid = ?",
-        )
-        .bind(STATUS_ENQUEUED)
-        .bind(queue)
-        .bind(Utc::now().timestamp_millis())
-        .bind(id)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        let mut conn = self.pool.acquire().await?;
+        self.enqueue_existing_on(&mut conn, id, queue).await
     }
 
     async fn cancel_workflows(&self, ids: &[String]) -> Result<()> {
@@ -1947,91 +2188,22 @@ impl StateProvider for SqliteProvider {
         if ids.is_empty() {
             return Ok(());
         }
-        let now = Utc::now().timestamp_millis();
-        let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new("");
-        if options.cancel_children {
-            qb.push("WITH RECURSIVE targets AS (SELECT workflow_uuid FROM workflow_status WHERE workflow_uuid IN (");
-            push_bind_list(&mut qb, ids);
-            qb.push(") OR parent_workflow_id IN (");
-            push_bind_list(&mut qb, ids);
-            qb.push(") UNION SELECT w.workflow_uuid FROM workflow_status w JOIN targets t ON w.parent_workflow_id = t.workflow_uuid) ");
-        }
-        qb.push("UPDATE workflow_status SET status = ");
-        qb.push_bind(STATUS_CANCELLED)
-            .push(", completed_at = ")
-            .push_bind(now)
-            .push(", started_at_epoch_ms = NULL, queue_name = NULL, deduplication_id = NULL, updated_at = ")
-            .push_bind(now)
-            .push(" WHERE workflow_uuid IN (");
-        if options.cancel_children {
-            qb.push("SELECT workflow_uuid FROM targets");
-        } else {
-            push_bind_list(&mut qb, ids);
-        }
-        qb.push(") AND status NOT IN (");
-        push_bind_list(&mut qb, &[STATUS_SUCCESS, STATUS_ERROR, STATUS_CANCELLED]);
-        qb.push(")");
-        qb.build().execute(&self.pool).await?;
-        Ok(())
+        let mut conn = self.pool.acquire().await?;
+        self.cancel_workflows_on(&mut conn, ids, options).await
     }
 
     async fn resume_workflows(&self, ids: &[String]) -> Result<Vec<String>> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let now = Utc::now().timestamp_millis();
-        let mut qb: QueryBuilder<Sqlite> =
-            QueryBuilder::new("UPDATE workflow_status SET status = ");
-        qb.push_bind(STATUS_PENDING)
-            .push(", recovery_attempts = 0, workflow_deadline_epoch_ms = NULL, deduplication_id = NULL, started_at_epoch_ms = NULL, completed_at = NULL, updated_at = ")
-            .push_bind(now)
-            .push(" WHERE workflow_uuid IN (");
-        push_bind_list(&mut qb, ids);
-        qb.push(") AND status NOT IN (");
-        push_bind_list(&mut qb, &[STATUS_SUCCESS, STATUS_ERROR]);
-        qb.push(") RETURNING workflow_uuid");
-        let resumed = qb
-            .build_query_scalar::<String>()
-            .fetch_all(&self.pool)
-            .await?;
-        Ok(resumed)
+        let mut conn = self.pool.acquire().await?;
+        self.resume_workflows_on(&mut conn, ids).await
     }
 
     async fn delete_workflows(&self, ids: &[String], delete_children: bool) -> Result<()> {
-        if ids.is_empty() {
-            return Ok(());
-        }
-        // ON DELETE CASCADE removes each workflow's event / stream rows. Steps
-        // and payload rows are deleted by name in the same transaction: neither
-        // has a foreign key.
-        let mut qb: QueryBuilder<Sqlite> = if delete_children {
-            let mut qb = QueryBuilder::new(
-                "WITH RECURSIVE targets AS (
-                     SELECT workflow_uuid FROM workflow_status WHERE workflow_uuid IN (",
-            );
-            push_bind_list(&mut qb, ids);
-            qb.push(
-                ")
-                     UNION
-                     SELECT w.workflow_uuid FROM workflow_status w
-                       JOIN targets t ON w.parent_workflow_id = t.workflow_uuid
-                 )
-                 DELETE FROM workflow_status
-                 WHERE workflow_uuid IN (SELECT workflow_uuid FROM targets)",
-            );
-            qb
-        } else {
-            let mut qb = QueryBuilder::new("DELETE FROM workflow_status WHERE workflow_uuid IN (");
-            push_bind_list(&mut qb, ids);
-            qb.push(")");
-            qb
-        };
-        qb.push(" RETURNING workflow_uuid");
         let mut tx = self.pool.begin().await?;
-        let mut gone: Vec<String> = qb.build_query_scalar().fetch_all(&mut *tx).await?;
-        // The ids asked for go too, so a run already gone leaves nothing.
-        gone.extend_from_slice(ids);
-        delete_dependents(&mut tx, &gone).await?;
+        self.delete_workflows_on(&mut tx, ids, delete_children)
+            .await?;
         tx.commit().await?;
         Ok(())
     }
@@ -2158,17 +2330,9 @@ impl StateProvider for SqliteProvider {
     }
 
     async fn set_workflow_delay(&self, id: &str, delay_until_ms: i64) -> Result<bool> {
-        let res = sqlx::query(
-            "UPDATE workflow_status SET delay_until_epoch_ms = ?, updated_at = ?
-             WHERE workflow_uuid = ? AND status = ?",
-        )
-        .bind(delay_until_ms)
-        .bind(Utc::now().timestamp_millis())
-        .bind(id)
-        .bind(STATUS_DELAYED)
-        .execute(&self.pool)
-        .await?;
-        Ok(res.rows_affected() > 0)
+        let mut conn = self.pool.acquire().await?;
+        self.set_workflow_delay_on(&mut conn, id, delay_until_ms)
+            .await
     }
 
     async fn set_workflow_attributes(
@@ -2207,71 +2371,76 @@ impl StateProvider for SqliteProvider {
         params: &ForkParams,
         timeout_ms: Option<i64>,
     ) -> Result<()> {
-        if timeout_ms.is_some_and(|timeout| timeout < 0) {
-            return Err(crate::error::Error::app("fork timeout cannot be negative"));
-        }
-        let original_id = params.original_id.as_str();
-        let new_id = params.new_id.as_str();
-        let start_step = params.start_step;
         let mut tx = self.pool.begin().await?;
-        let now = Utc::now().timestamp_millis();
-
-        let inserted = sqlx::query(concat!(
-            "INSERT INTO workflow_status
-                 (workflow_uuid, status, name, inputs, serialization, executor_id,
-                  application_version, application_id, forked_from, recovery_attempts,
-                  authenticated_user, assumed_role, authenticated_roles,
-                  class_name, config_name, queue_name, queue_partition_key,
-                  attributes, created_at, updated_at, workflow_timeout_ms)
-             SELECT ?, ?, name, ",
-            payload_col!("workflow_input", "inputs"),
-            ", serialization, '',
-                    COALESCE(?, application_version), application_id, ?, 0,
-                    authenticated_user, assumed_role, authenticated_roles,
-                    class_name, config_name, ?, ?, attributes, ?, ?, ?
-             FROM workflow_status WHERE workflow_uuid = ?",
-        ))
-        .bind(new_id)
-        .bind(STATUS_ENQUEUED)
-        // Same normalization as `WorkflowStatus::app_version_opt`: an explicitly
-        // empty override means "unset" and must persist as NULL.
-        .bind(params.app_version.as_deref().filter(|v| !v.is_empty()))
-        .bind(original_id)
-        .bind(&params.queue_name)
-        .bind(params.partition_key.as_deref())
-        .bind(now)
-        .bind(now)
-        .bind(timeout_ms)
-        .bind(original_id)
-        .execute(&mut *tx)
-        .await?;
-        if inserted.rows_affected() == 0 {
-            return Err(crate::error::Error::nonexistent_workflow(original_id));
-        }
-
-        sqlx::query("UPDATE workflow_status SET was_forked_from = TRUE WHERE workflow_uuid = ?")
-            .bind(original_id)
-            .execute(&mut *tx)
-            .await?;
-
-        if start_step > 0 {
-            sqlx::query(
-                "INSERT INTO operation_outputs
-                     (workflow_uuid, function_id, function_name, output, error,
-                      child_workflow_id, serialization)
-                 SELECT ?, function_id, function_name, output, error,
-                        child_workflow_id, serialization
-                 FROM operation_outputs WHERE workflow_uuid = ? AND function_id < ?",
-            )
-            .bind(new_id)
-            .bind(original_id)
-            .bind(start_step)
-            .execute(&mut *tx)
-            .await?;
-        }
-
+        self.fork_workflow_on(&mut tx, params, timeout_ms).await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    async fn manage_from_workflow(
+        &self,
+        workflow_id: &str,
+        seq: i32,
+        step_name: &str,
+        call: &ManagementCall,
+    ) -> Result<Value> {
+        let tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        // The checkpoint goes in first, as on Postgres; here the write lock
+        // already keeps a second execution out.
+        let mut tx = match self
+            .claim_step_or_recorded(tx, workflow_id, seq, step_name)
+            .await?
+        {
+            Ok(tx) => tx,
+            Err(recorded) => return Ok(recorded),
+        };
+        let output = match call {
+            ManagementCall::Cancel { ids, options } => {
+                self.cancel_workflows_on(&mut tx, ids, *options).await?;
+                Value::Null
+            }
+            ManagementCall::Resume { ids, queue } => {
+                for id in self.resume_workflows_on(&mut tx, ids).await? {
+                    self.enqueue_existing_on(&mut tx, &id, queue).await?;
+                }
+                let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+                    "SELECT workflow_uuid FROM workflow_status WHERE workflow_uuid IN (",
+                );
+                push_bind_list(&mut qb, ids);
+                qb.push(")");
+                let existing: Vec<String> = qb.build_query_scalar().fetch_all(&mut *tx).await?;
+                ManagementCall::found(ids, &existing)
+            }
+            ManagementCall::Fork { params, timeout_ms } => {
+                self.fork_workflow_on(&mut tx, params, *timeout_ms).await?;
+                Value::String(params.new_id.clone())
+            }
+            ManagementCall::Delete {
+                ids,
+                delete_children,
+            } => {
+                self.delete_workflows_on(&mut tx, ids, *delete_children)
+                    .await?;
+                Value::Null
+            }
+            ManagementCall::SetDelay { id, delay_until_ms } => Value::Bool(
+                self.set_workflow_delay_on(&mut tx, id, *delay_until_ms)
+                    .await?,
+            ),
+        };
+        if !output.is_null() {
+            sqlx::query(
+                "UPDATE operation_outputs SET output = ?
+                 WHERE workflow_uuid = ? AND function_id = ?",
+            )
+            .bind(self.serializer.encode(&output)?)
+            .bind(workflow_id)
+            .bind(seq)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(output)
     }
 
     async fn claim_for_recovery(&self, req: &RecoveryClaimRequest<'_>) -> Result<RecoveryClaim> {

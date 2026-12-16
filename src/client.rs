@@ -13,7 +13,7 @@ use crate::engine::{
 use crate::error::{Error, ErrorCode, Result};
 use crate::handle::WorkflowHandle;
 use crate::provider::{
-    CancelOptions, ForkParams, ListFilter, StateProvider, StepInfo, StepListOptions, VersionInfo,
+    CancelOptions, ListFilter, StateProvider, StepInfo, StepListOptions, VersionInfo,
     WorkflowStatus, STATUS_DELAYED, STATUS_ENQUEUED,
 };
 use crate::schedule::{
@@ -421,32 +421,15 @@ impl Client {
         start_step: i32,
         opts: WorkflowOptions,
     ) -> Result<WorkflowHandle<O>> {
-        if opts.partition_key.is_some() && opts.queue.is_none() {
-            return Err(Error::app("a queue partition key requires a queue name"));
-        }
-        let timeout_ms = opts
-            .timeout
-            .map(|d| i64::try_from(d.as_millis()))
-            .transpose()
-            .map_err(|_| Error::app("fork timeout exceeds the supported millisecond range"))?;
-        let new_id = opts
-            .workflow_id
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let (params, timeout_ms) =
+            crate::engine::fork_params(original_id, start_step, opts, crate::engine::random_id())?;
         self.provider
-            .fork_workflow_with_timeout(
-                &ForkParams {
-                    original_id: original_id.to_string(),
-                    new_id: new_id.clone(),
-                    start_step,
-                    app_version: opts.app_version.filter(|v| !v.is_empty()),
-                    queue_name: opts.queue.unwrap_or_else(|| INTERNAL_QUEUE.to_string()),
-                    partition_key: opts.partition_key,
-                },
-                timeout_ms,
-            )
+            .fork_workflow_with_timeout(&params, timeout_ms)
             .await?;
-        Ok(WorkflowHandle::polling(new_id, self.provider.clone()))
+        Ok(WorkflowHandle::polling(
+            params.new_id,
+            self.provider.clone(),
+        ))
     }
 
     /// **Replace** the custom attributes attached to workflow `id` — arbitrary

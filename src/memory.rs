@@ -2,11 +2,11 @@ use crate::error::{Error, Result};
 use crate::provider::{
     col_bool, col_i64, col_str, decode_roles, encode_roles, is_terminal, CancelOptions,
     DebounceOutcome, DebounceRequest, DequeueRequest, ExportedWorkflow, ForkParams, ListFilter,
-    NotificationInfo, RecordedStep, RecoveryClaim, RecoveryClaimRequest, StateProvider,
-    StepAggregate, StepAggregateQuery, StepInfo, StepListOptions, StepOutcome, VersionInfo,
-    WorkflowAggregate, WorkflowAggregateQuery, WorkflowStatus, STATUS_CANCELLED, STATUS_DELAYED,
-    STATUS_ENQUEUED, STATUS_ERROR, STATUS_MAX_RECOVERY_ATTEMPTS_EXCEEDED, STATUS_PENDING,
-    STATUS_SUCCESS, STREAM_CLOSED_SENTINEL,
+    ManagementCall, NotificationInfo, RecordedStep, RecoveryClaim, RecoveryClaimRequest,
+    StateProvider, StepAggregate, StepAggregateQuery, StepInfo, StepListOptions, StepOutcome,
+    VersionInfo, WorkflowAggregate, WorkflowAggregateQuery, WorkflowStatus, STATUS_CANCELLED,
+    STATUS_DELAYED, STATUS_ENQUEUED, STATUS_ERROR, STATUS_MAX_RECOVERY_ATTEMPTS_EXCEEDED,
+    STATUS_PENDING, STATUS_SUCCESS, STREAM_CLOSED_SENTINEL,
 };
 use crate::schedule::{ScheduleFilter, ScheduleStatus, ScheduleUpdate, WorkflowSchedule};
 use crate::tx::TxBody;
@@ -910,14 +910,7 @@ impl StateProvider for InMemoryProvider {
     }
 
     async fn enqueue_existing(&self, id: &str, queue: &str) -> Result<()> {
-        let mut g = self.inner.lock().await;
-        if let Some(row) = g.workflows.get_mut(id) {
-            row.status = STATUS_ENQUEUED.to_string();
-            row.queue_name = Some(queue.to_string());
-            row.executor_id = String::new();
-            row.started_at_ms = None;
-            row.updated_at = Utc::now();
-        }
+        enqueue_existing(&mut *self.inner.lock().await, id, queue);
         Ok(())
     }
 
@@ -931,103 +924,25 @@ impl StateProvider for InMemoryProvider {
         ids: &[String],
         options: CancelOptions,
     ) -> Result<()> {
-        let mut g = self.inner.lock().await;
-        let mut targets = ids.to_vec();
-        if options.cancel_children {
-            let mut i = 0;
-            while i < targets.len() {
-                let parent = targets[i].clone();
-                i += 1;
-                for (id, row) in &g.workflows {
-                    if row.parent_workflow_id.as_deref() == Some(parent.as_str())
-                        && !targets.contains(id)
-                    {
-                        targets.push(id.clone());
-                    }
-                }
-            }
-        }
-        let now = Utc::now();
-        for id in targets {
-            if let Some(row) = g.workflows.get_mut(&id) {
-                if !matches!(
-                    row.status.as_str(),
-                    STATUS_SUCCESS | STATUS_ERROR | STATUS_CANCELLED
-                ) {
-                    row.status = STATUS_CANCELLED.to_string();
-                    row.completed_at_ms = Some(now.timestamp_millis());
-                    row.started_at_ms = None;
-                    row.queue_name = None;
-                    row.dedup_id = None;
-                    row.updated_at = now;
-                }
-            }
-        }
+        cancel_workflows(&mut *self.inner.lock().await, ids, options);
         Ok(())
     }
 
     async fn resume_workflows(&self, ids: &[String]) -> Result<Vec<String>> {
-        let mut g = self.inner.lock().await;
-        let now = Utc::now();
-        let mut resumed = Vec::new();
-        for id in ids {
-            let Some(row) = g.workflows.get_mut(id) else {
-                continue;
-            };
-            // Same gate as resume_workflow: skip only SUCCESS/ERROR.
-            if matches!(row.status.as_str(), STATUS_SUCCESS | STATUS_ERROR) {
-                continue;
-            }
-            row.status = STATUS_PENDING.to_string();
-            row.recovery_attempts = 0;
-            row.deadline_ms = None;
-            row.dedup_id = None;
-            row.started_at_ms = None;
-            row.completed_at_ms = None;
-            row.updated_at = now;
-            resumed.push(id.clone());
-        }
-        Ok(resumed)
+        Ok(resume_workflows(&mut *self.inner.lock().await, ids))
     }
 
     async fn delete_workflows(&self, ids: &[String], delete_children: bool) -> Result<()> {
-        let mut g = self.inner.lock().await;
-        let mut targets: Vec<String> = ids.to_vec();
-        if delete_children {
-            // Breadth-first over parent_workflow_id, mirroring the SQL backends'
-            // recursive descendant collection.
-            let mut i = 0;
-            while i < targets.len() {
-                let parent = targets[i].clone();
-                i += 1;
-                for (cid, row) in g.workflows.iter() {
-                    if row.parent_workflow_id.as_deref() == Some(parent.as_str())
-                        && !targets.contains(cid)
-                    {
-                        targets.push(cid.clone());
-                    }
-                }
-            }
-        }
-        for id in &targets {
-            g.workflows.remove(id);
-            g.steps.retain(|(wf, _), _| wf != id);
-            g.streams.retain(|(wf, _), _| wf != id);
-            g.notifications.retain(|n| &n.destination_id != id);
-        }
+        delete_workflows(&mut *self.inner.lock().await, ids, delete_children);
         Ok(())
     }
 
     async fn set_workflow_delay(&self, id: &str, delay_until_ms: i64) -> Result<bool> {
-        let mut g = self.inner.lock().await;
-        if let Some(row) = g.workflows.get_mut(id) {
-            if row.status == STATUS_DELAYED {
-                row.delay_until_ms = Some(delay_until_ms);
-                row.updated_at = Utc::now();
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        Ok(set_workflow_delay(
+            &mut *self.inner.lock().await,
+            id,
+            delay_until_ms,
+        ))
     }
 
     async fn set_workflow_attributes(
@@ -1065,56 +980,52 @@ impl StateProvider for InMemoryProvider {
         params: &ForkParams,
         timeout_ms: Option<i64>,
     ) -> Result<()> {
-        if timeout_ms.is_some_and(|timeout| timeout < 0) {
-            return Err(crate::error::Error::app("fork timeout cannot be negative"));
-        }
-        let original_id = params.original_id.as_str();
-        let new_id = params.new_id.as_str();
-        let start_step = params.start_step;
+        fork_workflow(&mut *self.inner.lock().await, params, timeout_ms)
+    }
+
+    async fn manage_from_workflow(
+        &self,
+        workflow_id: &str,
+        seq: i32,
+        step_name: &str,
+        call: &ManagementCall,
+    ) -> Result<Value> {
         let mut g = self.inner.lock().await;
-        let original = g
-            .workflows
-            .get(original_id)
-            .cloned()
-            .ok_or_else(|| Error::nonexistent_workflow(original_id))?;
-
-        let mut forked = WorkflowStatus::new(
-            new_id,
-            &original.name,
-            original.input.clone(),
-            STATUS_ENQUEUED,
-            "",
-            params
-                .app_version
-                .as_deref()
-                .unwrap_or(&original.app_version),
-        );
-        forked.timeout_ms = timeout_ms;
-        forked.forked_from = Some(original_id.to_string());
-        forked.authenticated_user = original.authenticated_user.clone();
-        forked.assumed_role = original.assumed_role.clone();
-        forked.authenticated_roles = original.authenticated_roles.clone();
-        forked.class_name = original.class_name.clone();
-        forked.config_name = original.config_name.clone();
-        forked.attributes = original.attributes.clone();
-        forked.queue_name = Some(params.queue_name.clone());
-        forked.queue_partition_key = params.partition_key.clone();
-        g.workflows.insert(new_id.to_string(), forked);
-
-        // (`was_forked_from` is tracked only by the SQL backends, for
-        // observability; the in-memory provider has no such column.)
-
-        // Copy step checkpoints with seq < start_step into the forked workflow.
-        let copied: Vec<(i32, StepRow)> = g
-            .steps
-            .iter()
-            .filter(|((wid, seq), _)| wid == original_id && *seq < start_step)
-            .map(|((_, seq), v)| (*seq, v.clone()))
-            .collect();
-        for (seq, v) in copied {
-            g.steps.insert((new_id.to_string(), seq), v);
+        if let Some(recorded) = recorded_at(&g, workflow_id, seq, step_name)? {
+            return step_row_outcome(recorded).into_value_result();
         }
-        Ok(())
+        let output = match call {
+            ManagementCall::Cancel { ids, options } => {
+                cancel_workflows(&mut g, ids, *options);
+                Value::Null
+            }
+            ManagementCall::Resume { ids, queue } => {
+                for id in resume_workflows(&mut g, ids) {
+                    enqueue_existing(&mut g, &id, queue);
+                }
+                ids.iter()
+                    .filter(|id| g.workflows.contains_key(*id))
+                    .cloned()
+                    .map(Value::String)
+                    .collect()
+            }
+            ManagementCall::Fork { params, timeout_ms } => {
+                fork_workflow(&mut g, params, *timeout_ms)?;
+                Value::String(params.new_id.clone())
+            }
+            ManagementCall::Delete {
+                ids,
+                delete_children,
+            } => {
+                delete_workflows(&mut g, ids, *delete_children);
+                Value::Null
+            }
+            ManagementCall::SetDelay { id, delay_until_ms } => {
+                Value::Bool(set_workflow_delay(&mut g, id, *delay_until_ms))
+            }
+        };
+        checkpoint(&mut g, workflow_id, seq, step_name, output.clone());
+        Ok(output)
     }
 
     async fn claim_for_recovery(&self, req: &RecoveryClaimRequest<'_>) -> Result<RecoveryClaim> {
@@ -1899,6 +1810,171 @@ fn recorded_at<'g>(
         ));
     }
     Ok(Some(recorded))
+}
+
+/// [`StateProvider::cancel_workflows_with_options`] under a held lock.
+fn cancel_workflows(g: &mut Inner, ids: &[String], options: CancelOptions) {
+    let mut targets = ids.to_vec();
+    if options.cancel_children {
+        let mut i = 0;
+        while i < targets.len() {
+            let parent = targets[i].clone();
+            i += 1;
+            for (id, row) in &g.workflows {
+                if row.parent_workflow_id.as_deref() == Some(parent.as_str())
+                    && !targets.contains(id)
+                {
+                    targets.push(id.clone());
+                }
+            }
+        }
+    }
+    let now = Utc::now();
+    for id in targets {
+        if let Some(row) = g.workflows.get_mut(&id) {
+            if !matches!(
+                row.status.as_str(),
+                STATUS_SUCCESS | STATUS_ERROR | STATUS_CANCELLED
+            ) {
+                row.status = STATUS_CANCELLED.to_string();
+                row.completed_at_ms = Some(now.timestamp_millis());
+                row.started_at_ms = None;
+                row.queue_name = None;
+                row.dedup_id = None;
+                row.updated_at = now;
+            }
+        }
+    }
+}
+
+/// [`StateProvider::resume_workflows`] under a held lock.
+fn resume_workflows(g: &mut Inner, ids: &[String]) -> Vec<String> {
+    let now = Utc::now();
+    let mut resumed = Vec::new();
+    for id in ids {
+        let Some(row) = g.workflows.get_mut(id) else {
+            continue;
+        };
+        // Same gate as resume_workflow: skip only SUCCESS/ERROR.
+        if matches!(row.status.as_str(), STATUS_SUCCESS | STATUS_ERROR) {
+            continue;
+        }
+        row.status = STATUS_PENDING.to_string();
+        row.recovery_attempts = 0;
+        row.deadline_ms = None;
+        row.dedup_id = None;
+        row.started_at_ms = None;
+        row.completed_at_ms = None;
+        row.updated_at = now;
+        resumed.push(id.clone());
+    }
+    resumed
+}
+
+/// [`StateProvider::enqueue_existing`] under a held lock.
+fn enqueue_existing(g: &mut Inner, id: &str, queue: &str) {
+    if let Some(row) = g.workflows.get_mut(id) {
+        row.status = STATUS_ENQUEUED.to_string();
+        row.queue_name = Some(queue.to_string());
+        row.executor_id = String::new();
+        row.started_at_ms = None;
+        row.updated_at = Utc::now();
+    }
+}
+
+/// [`StateProvider::delete_workflows`] under a held lock.
+fn delete_workflows(g: &mut Inner, ids: &[String], delete_children: bool) {
+    let mut targets: Vec<String> = ids.to_vec();
+    if delete_children {
+        // Breadth-first over parent_workflow_id, mirroring the SQL backends'
+        // recursive descendant collection.
+        let mut i = 0;
+        while i < targets.len() {
+            let parent = targets[i].clone();
+            i += 1;
+            for (cid, row) in g.workflows.iter() {
+                if row.parent_workflow_id.as_deref() == Some(parent.as_str())
+                    && !targets.contains(cid)
+                {
+                    targets.push(cid.clone());
+                }
+            }
+        }
+    }
+    for id in &targets {
+        g.workflows.remove(id);
+        g.steps.retain(|(wf, _), _| wf != id);
+        g.streams.retain(|(wf, _), _| wf != id);
+        g.notifications.retain(|n| &n.destination_id != id);
+    }
+}
+
+/// [`StateProvider::set_workflow_delay`] under a held lock.
+fn set_workflow_delay(g: &mut Inner, id: &str, delay_until_ms: i64) -> bool {
+    if let Some(row) = g.workflows.get_mut(id) {
+        if row.status == STATUS_DELAYED {
+            row.delay_until_ms = Some(delay_until_ms);
+            row.updated_at = Utc::now();
+            return true;
+        }
+    }
+    false
+}
+
+/// [`StateProvider::fork_workflow_with_timeout`] under a held lock.
+fn fork_workflow(g: &mut Inner, params: &ForkParams, timeout_ms: Option<i64>) -> Result<()> {
+    if timeout_ms.is_some_and(|timeout| timeout < 0) {
+        return Err(crate::error::Error::app("fork timeout cannot be negative"));
+    }
+    let original_id = params.original_id.as_str();
+    let new_id = params.new_id.as_str();
+    let start_step = params.start_step;
+    let original = g
+        .workflows
+        .get(original_id)
+        .cloned()
+        .ok_or_else(|| Error::nonexistent_workflow(original_id))?;
+    if g.workflows.contains_key(new_id) {
+        return Err(Error::workflow_target_conflict(new_id));
+    }
+
+    let mut forked = WorkflowStatus::new(
+        new_id,
+        &original.name,
+        original.input.clone(),
+        STATUS_ENQUEUED,
+        "",
+        params
+            .app_version
+            .as_deref()
+            .unwrap_or(&original.app_version),
+    );
+    forked.timeout_ms = timeout_ms;
+    forked.forked_from = Some(original_id.to_string());
+    forked.authenticated_user = original.authenticated_user.clone();
+    forked.assumed_role = original.assumed_role.clone();
+    forked.authenticated_roles = original.authenticated_roles.clone();
+    forked.class_name = original.class_name.clone();
+    forked.config_name = original.config_name.clone();
+    forked.attributes = original.attributes.clone();
+    forked.queue_name = Some(params.queue_name.clone());
+    forked.queue_partition_key = params.partition_key.clone();
+    g.workflows.insert(new_id.to_string(), forked);
+
+    // (`was_forked_from` is tracked only by the SQL backends, for
+    // observability; the in-memory provider has no such column.)
+
+    // Copy step checkpoints with seq < start_step into the forked workflow.
+    let copied: Vec<(i32, StepRow)> = g
+        .steps
+        .iter()
+        .filter(|((wid, seq), _)| wid == original_id && *seq < start_step)
+        .map(|((_, seq), v)| (*seq, v.clone()))
+        .collect();
+    for (seq, v) in copied {
+        g.steps.insert((new_id.to_string(), seq), v);
+    }
+    Ok(())
 }
 
 /// Record `step_name` with `output` at `(workflow_id, seq)`.
