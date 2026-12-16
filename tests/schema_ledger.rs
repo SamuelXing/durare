@@ -5,11 +5,13 @@ mod common;
 
 /// The newest migration this build embeds, the same on both dialects.
 /// Versions 48 to 99 are unused.
-const LATEST: i64 = 136;
+const LATEST: i64 = 142;
 
-/// The tables migrations 100 to 104 add `application_name` to.
-const APPLICATION_NAME_TABLES: [&str; 5] = [
+/// The tables migrations 100 to 104 add `application_name` to, and the one
+/// migration 138 creates with it.
+const APPLICATION_NAME_TABLES: [&str; 6] = [
     "application_versions",
+    "durable_object_state",
     "operation_outputs",
     "queues",
     "workflow_schedules",
@@ -21,7 +23,7 @@ const APPLICATION_NAME_TABLES: [&str; 5] = [
 /// each index they create that none of them drops. Several migrations here
 /// skip building an index a later one removes, which is only right if the
 /// result is this set. SQLite has all but the GIN index on `attributes`.
-const INDEXES: [&str; 27] = [
+const INDEXES: [&str; 29] = [
     "idx_application_versions_owner_timestamp",
     "idx_application_versions_timestamp",
     "idx_external_objects_store_created_at",
@@ -37,6 +39,8 @@ const INDEXES: [&str; 27] = [
     "idx_workflow_status_failed",
     "idx_workflow_status_forked_from",
     "idx_workflow_status_in_flight_v2",
+    "idx_workflow_status_object",
+    "idx_workflow_status_object_id",
     "idx_workflow_status_parent_workflow_id",
     "idx_workflow_status_partition_dequeue_v3",
     "idx_workflow_status_pending",
@@ -51,13 +55,18 @@ const INDEXES: [&str; 27] = [
     "workflow_status_created_at_index",
 ];
 
-/// The columns migrations 110 to 136 add to existing tables, as
+/// The columns migrations 110 to 142 add to existing tables, as
 /// `table.column`.
-const PEER_COLUMNS: [&str; 6] = [
+const PEER_COLUMNS: [&str; 11] = [
     "notifications.consumed_by_function_id",
     "operation_outputs.retention_timestamp",
+    "workflow_schedules.object_id",
+    "workflow_schedules.object_name",
+    "workflow_schedules.queue_partition_key",
     "workflow_status.archive_pending",
     "workflow_status.creator_xid",
+    "workflow_status.object_id",
+    "workflow_status.object_name",
     "workflow_status.result_waiter_ids",
     "workflow_status.suspend_key",
 ];
@@ -170,15 +179,15 @@ async fn pg_schema_version_lives_in_the_shared_ledger() -> Result<()> {
         .await?;
         assert_eq!(indexes, INDEXES);
 
-        // Migration 105 leaves one enqueue_workflow, taking a trailing
-        // application_name: omitted, the run is unclaimed; given, it is owned.
+        // Migration 141 leaves one enqueue_workflow. Its application_name,
+        // from 105, decides the owner: omitted, the run is unclaimed.
         let arities: Vec<i16> = sqlx::query_scalar(
             "SELECT p.pronargs FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
              WHERE n.nspname = 'dbos' AND p.proname = 'enqueue_workflow'",
         )
         .fetch_all(&pool)
         .await?;
-        assert_eq!(arities, [17]);
+        assert_eq!(arities, [19]);
         sqlx::raw_sql(
             "SELECT dbos.enqueue_workflow('wf', 'q', workflow_id => 'unclaimed');
              SELECT dbos.enqueue_workflow('wf', 'q', workflow_id => 'owned', application_name => 'app')",
@@ -216,6 +225,24 @@ async fn pg_schema_version_lives_in_the_shared_ledger() -> Result<()> {
             .fetch_one(&pool)
             .await?;
         assert_eq!(inputs, 2, "each enqueue stored its input");
+        // 141's arguments name the durable object a run belongs to, both or
+        // neither.
+        let id: String = sqlx::query_scalar(
+            "SELECT dbos.enqueue_workflow('wf', 'q', object_name => 'Cart', object_id => 'c1')",
+        )
+        .fetch_one(&pool)
+        .await?;
+        let object: (Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT object_name, object_id FROM dbos.workflow_status WHERE workflow_uuid = $1",
+        )
+        .bind(&id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(object, (Some("Cart".to_owned()), Some("c1".to_owned())));
+        let half = sqlx::query("SELECT dbos.enqueue_workflow('wf', 'q', object_name => 'Cart')")
+            .execute(&pool)
+            .await;
+        assert!(half.is_err(), "an object name without an id");
         sqlx::query("DELETE FROM dbos.workflow_status")
             .execute(&pool)
             .await?;

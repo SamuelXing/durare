@@ -8,6 +8,24 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Migrations 137 to 142, the schema behind the reference SDKs' durable
+  objects, which brings both databases level with the Go and Python SDKs at
+  142. This is schema only, and durare has no durable objects:
+  `workflow_status.object_name` and `object_id` with two partial indexes, the
+  `durable_object_state` table, three `workflow_schedules` columns, and an
+  `enqueue_workflow()` SQL function that takes the object's name and id.
+  durare leaves `durable_object_state` alone when it resets the database.
+  It does not yet tell a peer's schedule on a durable object from an ordinary
+  one: see the known gap in `docs/schema.md` before running durare's
+  scheduler beside a peer that schedules object methods (#294).
+
+  **Upgrade note.** Nothing is rewritten or copied. On Postgres the migration
+  holds its locks on the system tables for two scans of `workflow_status`, to
+  build two partial indexes that come out empty unless a peer already runs
+  durable objects. The 17-argument `enqueue_workflow()` is replaced by one
+  with two more trailing, defaulted arguments, so existing calls keep
+  working; a `GRANT` or `COMMENT` an operator put on the old signature is
+  dropped with it.
 - Migrations 131 to 136, which bring the system schema level with the Go SDK
   again. This is schema only: the `external_objects` table, the
   `enqueue_workflow()` SQL function as the reference SDKs now define it,

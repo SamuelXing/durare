@@ -1745,8 +1745,9 @@ pub trait StateProvider: Send + Sync {
     /// Delete every row of the system tables this version uses, keeping the
     /// schema and the version it records: every run, step, message, event,
     /// stream, schedule, queue and application version any process has stored.
-    /// Application tables are left alone, wherever they live, and so is
-    /// `external_objects`, which points at objects another SDK stored. For clearing
+    /// Application tables are left alone, wherever they live, and so are
+    /// `external_objects`, which points at objects another SDK stored, and
+    /// `durable_object_state`, another SDK's durable objects. For clearing
     /// state between tests. Nothing guards it: a process that is running
     /// against the database loses its work. Prefer
     /// [`DurableEngine::reset_system_database`](crate::DurableEngine::reset_system_database),
