@@ -71,6 +71,21 @@ impl ScheduleStatus {
     }
 }
 
+/// The SQL predicate for a schedule durare can see: one that does not target a
+/// durable object. `WorkflowSchedule` cannot say that a schedule does, so a
+/// row read through it would be fired as an ordinary workflow of its name;
+/// every statement that reads or changes a schedule carries this instead.
+pub(crate) const ORDINARY_SCHEDULE: &str = "object_name IS NULL";
+
+/// A schedule name `apply_schedules` was given that a durable object's
+/// schedule already holds.
+pub(crate) fn object_schedule_conflict(name: &str) -> crate::Error {
+    crate::Error::app(format!(
+        "schedule `{name}` targets a durable object and cannot be replaced: \
+         manage it with the SDK that owns the object, or use another name"
+    ))
+}
+
 /// A persisted cron schedule for a registered workflow.
 #[derive(Clone, Debug)]
 pub struct WorkflowSchedule {
