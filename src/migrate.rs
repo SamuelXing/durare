@@ -16,9 +16,10 @@ use sqlx::migrate::{Migration, Migrator};
 
 /// The tables durare reads or writes, in the order writers take them. Two
 /// kinds of table are left out, so nothing this binary does by this list
-/// touches them: one a newer peer has added, and `external_objects`
-/// (migration 131), whose rows are the only pointers to objects in another
-/// SDK's store and are that SDK's to remove.
+/// touches them: one a newer peer has added, and the two only another SDK
+/// writes. Those are `external_objects` (migration 131), whose rows are the
+/// only pointers to objects in that SDK's store, and `durable_object_state`
+/// (migration 138), its durable objects' state.
 pub(crate) const SYSTEM_TABLES: [&str; 12] = [
     "workflow_status",
     "operation_outputs",

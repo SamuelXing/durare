@@ -4,7 +4,7 @@ DBOS keeps all of its durable state in the database (Postgres, or SQLite for
 local use). If a process dies partway through a workflow, everything needed to
 resume it lives in these tables, so it's worth knowing how they fit together.
 
-There are thirteen tables, twelve of which durare uses, built up over the migrations in
+There are fourteen tables, twelve of which durare uses, built up over the migrations in
 [`migrations/`](../migrations), which run from 1 to 47 and then from 100 on.
 Versions from 100 on are shared: every DBOS SDK defines the same migration at
 the same version. The layout matches the Go and Python SDKs
@@ -381,8 +381,36 @@ what durare does today:
   this one's result. durare does not write or read it yet, so it does not wake
   a peer's workflow that is suspended on a run durare finishes.
 
-On SQLite, 132 and 133 do nothing: there is no SQL function to rewrite, and
-the defaults are unchanged. Both dialects end at the same version.
+Migrations 137 to 142 add what the reference SDKs' durable objects need. A
+durable object is a named instance whose methods run as workflows, one at a
+time, with state kept in the database. durare has no durable objects, and
+none of these changes what it does:
+
+- `workflow_status.object_name` and `object_id` (137) name the object a
+  workflow is a method call on, and two partial indexes (140, 142) list such
+  workflows by type or by id. Ordinary workflows leave both columns NULL and
+  add nothing to either index. durare reads and writes neither column, so a
+  fork or an import it makes of an object's workflow does not carry them: the
+  copy is an ordinary run of the same name, outside the object's
+  one-at-a-time order.
+- `durable_object_state` (138) holds each object's state by key. It has no
+  foreign key to `workflow_status`, so deleting workflows never touches it,
+  and durare leaves it alone when it resets the database, as it does
+  `external_objects`.
+- `workflow_schedules.object_name`, `object_id` and `queue_partition_key`
+  (139) let a schedule target an object's method. durare's schedules leave
+  them NULL. **Known gap:** durare's scheduler does not read them either, and
+  it fires every active schedule in the table. A peer's schedule on an object
+  is therefore fired by durare as an ordinary workflow of that name, with no
+  object and no partition key, under the same per-tick id the peer would use
+  (#294). Until that is fixed, do not run a durare engine against a database
+  where a peer schedules durable object methods. Re-applying a schedule of
+  the same name from durare also clears a peer's three columns.
+- `enqueue_workflow()` (141) takes `object_name` and `object_id`, both or
+  neither. The earlier signature is dropped, so one function remains.
+
+On SQLite, 132, 133 and 141 do nothing: there is no SQL function to rewrite,
+and the defaults are unchanged. Both dialects end at the same version.
 
 **`application_name`** (migrations 100 to 107) lets several applications share
 one system database. Five tables carry it: `workflow_status`, `queues`,
