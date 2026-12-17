@@ -15,9 +15,6 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `durable_object_state` table, three `workflow_schedules` columns, and an
   `enqueue_workflow()` SQL function that takes the object's name and id.
   durare leaves `durable_object_state` alone when it resets the database.
-  It does not yet tell a peer's schedule on a durable object from an ordinary
-  one: see the known gap in `docs/schema.md` before running durare's
-  scheduler beside a peer that schedules object methods (#294).
 
   **Upgrade note.** Nothing is rewritten or copied. On Postgres the migration
   holds its locks on the system tables for two scans of `workflow_status`, to
@@ -336,6 +333,13 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A schedule another SDK put on a durable object is no longer fired as an
+  ordinary workflow. durare's scheduler fired every active schedule by
+  workflow name, under the per-tick id the owning SDK would have used. Such
+  a schedule (`object_name` set) is now invisible to durare on Postgres and
+  SQLite: not listed, fired or changed, and `apply_schedules` refuses a batch
+  that names it instead of replacing it. `docs/schema.md` has the details
+  (#294).
 - A message consumed by `recv` records the step that took it, in
   `notifications.consumed_by_function_id`, as the reference SDKs do since
   shared migration 121. Their rewind deletes the messages the discarded steps

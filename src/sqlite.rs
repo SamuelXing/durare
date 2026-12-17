@@ -11,7 +11,10 @@ use crate::provider::{
     STATUS_MAX_RECOVERY_ATTEMPTS_EXCEEDED, STATUS_PENDING, STATUS_SUCCESS, STATUS_SUSPENDED,
     STEP_STATUS_EXPR, STREAM_CLOSED_SENTINEL,
 };
-use crate::schedule::{ScheduleFilter, ScheduleStatus, ScheduleUpdate, WorkflowSchedule};
+use crate::schedule::{
+    object_schedule_conflict, ScheduleFilter, ScheduleStatus, ScheduleUpdate, WorkflowSchedule,
+    ORDINARY_SCHEDULE,
+};
 use crate::serialize::{self, Serializer};
 use crate::tx::{TransactionOptions, Tx, TxBody};
 use crate::{RateLimiter, WorkflowQueue};
@@ -2823,6 +2826,7 @@ impl StateProvider for SqliteProvider {
             qb.push(", queue_name = ").push_bind(queue.as_deref());
         }
         qb.push(" WHERE schedule_name = ").push_bind(name);
+        qb.push(" AND ").push(ORDINARY_SCHEDULE);
         if qb.build().execute(&self.pool).await?.rows_affected() == 0 {
             return Err(Error::app(format!("schedule `{name}` not found")));
         }
@@ -2831,11 +2835,25 @@ impl StateProvider for SqliteProvider {
 
     async fn apply_schedules(&self, schedules: &[WorkflowSchedule]) -> Result<()> {
         let mut tx = self.pool.begin().await?;
+        let mut taken: QueryBuilder<Sqlite> = QueryBuilder::new(format!(
+            "SELECT schedule_name FROM workflow_schedules \
+             WHERE NOT ({ORDINARY_SCHEDULE}) AND schedule_name IN ("
+        ));
+        let names: Vec<&str> = schedules.iter().map(|s| s.schedule_name.as_str()).collect();
+        push_bind_list(&mut taken, &names);
+        taken.push(") ORDER BY schedule_name LIMIT 1");
+        let taken: Option<String> = taken.build_query_scalar().fetch_optional(&mut *tx).await?;
+        // For the message only, as on Postgres.
+        if let Some(name) = taken {
+            return Err(object_schedule_conflict(&name));
+        }
         for s in schedules {
-            sqlx::query("DELETE FROM workflow_schedules WHERE schedule_name = ?")
-                .bind(&s.schedule_name)
-                .execute(&mut *tx)
-                .await?;
+            sqlx::query(&format!(
+                "DELETE FROM workflow_schedules WHERE schedule_name = ? AND {ORDINARY_SCHEDULE}"
+            ))
+            .bind(&s.schedule_name)
+            .execute(&mut *tx)
+            .await?;
             sqlx::query(
                 "INSERT INTO workflow_schedules (
                      schedule_id, schedule_name, workflow_name, schedule, status, context,
@@ -2860,11 +2878,12 @@ impl StateProvider for SqliteProvider {
     }
 
     async fn list_schedules(&self, filter: &ScheduleFilter) -> Result<Vec<WorkflowSchedule>> {
-        let mut qb = QueryBuilder::new(
+        let mut qb = QueryBuilder::new(format!(
             "SELECT schedule_id, schedule_name, workflow_name, schedule, status, context, \
-             last_fired_at, automatic_backfill, cron_timezone, queue_name FROM workflow_schedules",
-        );
-        let mut sep = " WHERE ";
+             last_fired_at, automatic_backfill, cron_timezone, queue_name FROM workflow_schedules \
+             WHERE {ORDINARY_SCHEDULE}"
+        ));
+        let mut sep = " AND ";
         if !filter.statuses.is_empty() {
             qb.push(sep).push("status IN (");
             let mut list = qb.separated(", ");
@@ -2900,29 +2919,35 @@ impl StateProvider for SqliteProvider {
     }
 
     async fn set_schedule_status(&self, name: &str, status: ScheduleStatus) -> Result<bool> {
-        let res = sqlx::query("UPDATE workflow_schedules SET status = ? WHERE schedule_name = ?")
-            .bind(status.as_str())
-            .bind(name)
-            .execute(&self.pool)
-            .await?;
+        let res = sqlx::query(&format!(
+            "UPDATE workflow_schedules SET status = ? WHERE schedule_name = ? AND {ORDINARY_SCHEDULE}"
+        ))
+        .bind(status.as_str())
+        .bind(name)
+        .execute(&self.pool)
+        .await?;
         Ok(res.rows_affected() > 0)
     }
 
     async fn set_schedule_last_fired(&self, name: &str, at_ms: i64) -> Result<()> {
         let at = DateTime::from_timestamp_millis(at_ms).map(|t| t.to_rfc3339());
-        sqlx::query("UPDATE workflow_schedules SET last_fired_at = ? WHERE schedule_name = ?")
-            .bind(at)
-            .bind(name)
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(&format!(
+            "UPDATE workflow_schedules SET last_fired_at = ? WHERE schedule_name = ? AND {ORDINARY_SCHEDULE}"
+        ))
+        .bind(at)
+        .bind(name)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
     async fn delete_schedule(&self, name: &str) -> Result<bool> {
-        let res = sqlx::query("DELETE FROM workflow_schedules WHERE schedule_name = ?")
-            .bind(name)
-            .execute(&self.pool)
-            .await?;
+        let res = sqlx::query(&format!(
+            "DELETE FROM workflow_schedules WHERE schedule_name = ? AND {ORDINARY_SCHEDULE}"
+        ))
+        .bind(name)
+        .execute(&self.pool)
+        .await?;
         Ok(res.rows_affected() > 0)
     }
 

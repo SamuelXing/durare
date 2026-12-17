@@ -12,7 +12,10 @@ use crate::provider::{
     STATUS_PENDING, STATUS_SUCCESS, STATUS_SUSPENDED, STEP_STATUS_EXPR, STREAM_CLOSED_SENTINEL,
     WORKFLOW_EVENTS_CHANNEL,
 };
-use crate::schedule::{ScheduleFilter, ScheduleStatus, ScheduleUpdate, WorkflowSchedule};
+use crate::schedule::{
+    object_schedule_conflict, ScheduleFilter, ScheduleStatus, ScheduleUpdate, WorkflowSchedule,
+    ORDINARY_SCHEDULE,
+};
 use crate::serialize::{self, Serializer};
 use crate::tx::{IsolationLevel, TransactionOptions, Tx, TxBody};
 use crate::{RateLimiter, WorkflowQueue};
@@ -3962,6 +3965,7 @@ impl StateProvider for PostgresProvider {
             qb.push(", queue_name = ").push_bind(queue.as_deref());
         }
         qb.push(" WHERE schedule_name = ").push_bind(name);
+        qb.push(" AND ").push(ORDINARY_SCHEDULE);
         if qb.build().execute(&self.pool).await?.rows_affected() == 0 {
             return Err(Error::app(format!("schedule `{name}` not found")));
         }
@@ -3970,9 +3974,25 @@ impl StateProvider for PostgresProvider {
 
     async fn apply_schedules(&self, schedules: &[WorkflowSchedule]) -> Result<()> {
         let mut tx = self.pool.begin().await?;
+        let names: Vec<&str> = schedules.iter().map(|s| s.schedule_name.as_str()).collect();
+        let taken: Option<String> = sqlx::query_scalar(&format!(
+            "SELECT schedule_name FROM {workflow_schedules}
+             WHERE schedule_name = ANY($1) AND NOT ({ORDINARY_SCHEDULE})
+             ORDER BY schedule_name LIMIT 1",
+            workflow_schedules = self.tables.workflow_schedules
+        ))
+        .bind(&names)
+        .fetch_optional(&mut *tx)
+        .await?;
+        // For the message only: the delete below would not remove such a row,
+        // and the insert after it would then fail on the name.
+        if let Some(name) = taken {
+            return Err(object_schedule_conflict(&name));
+        }
         for s in schedules {
             sqlx::query(&format!(
-                "DELETE FROM {workflow_schedules} WHERE schedule_name = $1",
+                "DELETE FROM {workflow_schedules}
+                 WHERE schedule_name = $1 AND {ORDINARY_SCHEDULE}",
                 workflow_schedules = self.tables.workflow_schedules
             ))
             .bind(&s.schedule_name)
@@ -4005,10 +4025,11 @@ impl StateProvider for PostgresProvider {
     async fn list_schedules(&self, filter: &ScheduleFilter) -> Result<Vec<WorkflowSchedule>> {
         let mut qb = QueryBuilder::new(format!(
             "SELECT schedule_id, schedule_name, workflow_name, schedule, status, context, \
-             last_fired_at, automatic_backfill, cron_timezone, queue_name FROM {workflow_schedules}",
+             last_fired_at, automatic_backfill, cron_timezone, queue_name FROM {workflow_schedules} \
+             WHERE {ORDINARY_SCHEDULE}",
             workflow_schedules = self.tables.workflow_schedules
         ));
-        let mut sep = " WHERE ";
+        let mut sep = " AND ";
         if !filter.statuses.is_empty() {
             let statuses: Vec<String> = filter
                 .statuses
@@ -4047,7 +4068,8 @@ impl StateProvider for PostgresProvider {
 
     async fn set_schedule_status(&self, name: &str, status: ScheduleStatus) -> Result<bool> {
         let res = sqlx::query(&format!(
-            "UPDATE {workflow_schedules} SET status = $1 WHERE schedule_name = $2",
+            "UPDATE {workflow_schedules} SET status = $1
+             WHERE schedule_name = $2 AND {ORDINARY_SCHEDULE}",
             workflow_schedules = self.tables.workflow_schedules
         ))
         .bind(status.as_str())
@@ -4060,7 +4082,8 @@ impl StateProvider for PostgresProvider {
     async fn set_schedule_last_fired(&self, name: &str, at_ms: i64) -> Result<()> {
         let at = DateTime::from_timestamp_millis(at_ms).map(|t| t.to_rfc3339());
         sqlx::query(&format!(
-            "UPDATE {workflow_schedules} SET last_fired_at = $1 WHERE schedule_name = $2",
+            "UPDATE {workflow_schedules} SET last_fired_at = $1
+             WHERE schedule_name = $2 AND {ORDINARY_SCHEDULE}",
             workflow_schedules = self.tables.workflow_schedules
         ))
         .bind(at)
@@ -4072,7 +4095,8 @@ impl StateProvider for PostgresProvider {
 
     async fn delete_schedule(&self, name: &str) -> Result<bool> {
         let res = sqlx::query(&format!(
-            "DELETE FROM {workflow_schedules} WHERE schedule_name = $1",
+            "DELETE FROM {workflow_schedules}
+             WHERE schedule_name = $1 AND {ORDINARY_SCHEDULE}",
             workflow_schedules = self.tables.workflow_schedules
         ))
         .bind(name)
