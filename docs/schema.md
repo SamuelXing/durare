@@ -349,6 +349,16 @@ Most of them are for those SDKs' benefit and change nothing durare does:
 - `workflow_status.creator_xid` (123) and `workflow_status.suspend_key` (126)
   are columns the reference SDKs write. durare does not write them; it reads
   `suspend_key` when it sends.
+- `workflow_status.owner_xid` changed meaning with 123: it is the token of
+  the execution that currently owns a run, and a reference SDK refuses a step
+  or outcome write whose token is not the row's (NULL never matches). durare
+  keeps half of that protocol. Whenever it takes a run from its execution it
+  clears the token (cancel, resume, a recovery that re-enqueues or parks, the
+  outcome write) or replaces it (a dequeue claim, a recovery that keeps the
+  run), so a peer's execution has its writes refused. The other half is not
+  done: durare's own executions do not check the token. A durare execution
+  whose run a peer has recovered and claimed can still record steps and the
+  run's outcome, and that outcome write clears the peer's token (#281).
 - `enqueue_workflow()` (113) stores the input in `workflow_input`, and
   `send_message()` (130) also wakes a `SUSPENDED` receiver.
 - A few versions do no work. 122 builds an index that 129 drops, so durare
@@ -382,8 +392,10 @@ what durare does today:
   a peer's workflow that is suspended on a run durare finishes.
 
 Migrations 137 to 142 add what the reference SDKs' durable objects need. A
-durable object is a named instance whose methods run as workflows, one at a
-time, with state kept in the database. durare has no durable objects, and
+durable object is a named instance whose methods run as workflows, with
+state kept in the database. The SDKs do not serialize an object's methods
+themselves: an application that wants one at a time puts them on a
+partitioned queue. durare has no durable objects, and
 none of these changes what it does:
 
 - `workflow_status.object_name` and `object_id` (137) name the object a
@@ -391,8 +403,8 @@ none of these changes what it does:
   workflows by type or by id. Ordinary workflows leave both columns NULL and
   add nothing to either index. durare reads and writes neither column, so a
   fork or an import it makes of an object's workflow does not carry them: the
-  copy is an ordinary run of the same name, outside the object's
-  one-at-a-time order.
+  copy is an ordinary run of the same name that its owner can no longer
+  route to the object.
 - `durable_object_state` (138) holds each object's state by key. It has no
   foreign key to `workflow_status`, so deleting workflows never touches it,
   and durare leaves it alone when it resets the database, as it does

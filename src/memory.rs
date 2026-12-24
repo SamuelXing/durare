@@ -1050,6 +1050,8 @@ impl StateProvider for InMemoryProvider {
             // This dispatch would exceed the cap: park the row instead.
             row.status = STATUS_MAX_RECOVERY_ATTEMPTS_EXCEEDED.to_string();
             row.dedup_id = None;
+            row.completed_at_ms = Some(now.timestamp_millis());
+            row.started_at_ms = None;
             RecoveryClaim::Parked { attempts }
         } else if req.requeue {
             // Give the row back to its queue; the dispatcher's own atomic

@@ -333,6 +333,19 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A workflow another DBOS SDK is executing has its writes refused once
+  durare cancels, resumes, re-enqueues or dead-letters it. Those SDKs fence
+  step writes on `workflow_status.owner_xid`, and Python and TypeScript fence
+  the outcome write on it alone; durare left the token in place, so a
+  workflow it had cancelled could go on and overwrite `CANCELLED` with
+  `SUCCESS`. durare now clears or replaces the token wherever a run leaves
+  its execution, on Postgres and SQLite. durare's own executions do not
+  check the token yet; `docs/schema.md` says what that leaves open (#281,
+  first part).
+- A workflow parked past its recovery limit gets a `completed_at`, and its
+  start time is cleared, as in the reference SDKs, on every provider. Without
+  it durare's own retention never collected such a run, and the
+  `completed_after` and `completed_before` filters missed it (#307).
 - A schedule another SDK put on a durable object is no longer fired as an
   ordinary workflow. durare's scheduler fired every active schedule by
   workflow name, under the per-tick id the owning SDK would have used. Such
