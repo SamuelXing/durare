@@ -2752,7 +2752,9 @@ pub trait StateProvider: Send + Sync {
     async fn list_workflow_streams(&self, workflow_id: &str) -> Result<Vec<(String, Vec<Value>)>>;
 
     /// Insert a schedule row. The `schedule_name` is unique, so creating one that
-    /// already exists is a unique violation.
+    /// already exists is a unique violation, including when a durable object's
+    /// schedule holds the name and [`list_schedules`](Self::list_schedules)
+    /// does not show it.
     async fn create_schedule(&self, schedule: &WorkflowSchedule) -> Result<()>;
 
     /// Atomically update the supplied definition fields without changing runtime
@@ -2769,11 +2771,14 @@ pub trait StateProvider: Send + Sync {
     /// single transaction, so the whole batch is all-or-nothing: a failure on
     /// any entry leaves every prior entry — and any pre-existing rows the batch
     /// would have replaced — untouched. The caller validates the entries and
-    /// mints a fresh `schedule_id` for each beforehand.
+    /// mints a fresh `schedule_id` for each beforehand. A name held by a
+    /// durable object's schedule fails the batch.
     async fn apply_schedules(&self, schedules: &[WorkflowSchedule]) -> Result<()>;
 
     /// All schedules matching `filter` (empty filter returns every schedule),
-    /// ordered by `schedule_name`.
+    /// ordered by `schedule_name`. A row another SDK put on a durable object
+    /// (`object_name` set) is left out, and no schedule write by name matches
+    /// one.
     async fn list_schedules(&self, filter: &ScheduleFilter) -> Result<Vec<WorkflowSchedule>>;
 
     /// Set a schedule's status. Returns whether a row matched.

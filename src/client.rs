@@ -620,7 +620,8 @@ impl Client {
     }
 
     /// All schedules matching `filter` (a default filter returns every
-    /// schedule), ordered by name.
+    /// schedule), ordered by name. Schedules another SDK put on a durable
+    /// object are left out.
     pub async fn list_schedules(&self, filter: &ScheduleFilter) -> Result<Vec<WorkflowSchedule>> {
         self.provider.list_schedules(filter).await
     }

@@ -399,13 +399,16 @@ none of these changes what it does:
   `external_objects`.
 - `workflow_schedules.object_name`, `object_id` and `queue_partition_key`
   (139) let a schedule target an object's method. durare's schedules leave
-  them NULL. **Known gap:** durare's scheduler does not read them either, and
-  it fires every active schedule in the table. A peer's schedule on an object
-  is therefore fired by durare as an ordinary workflow of that name, with no
-  object and no partition key, under the same per-tick id the peer would use
-  (#294). Until that is fixed, do not run a durare engine against a database
-  where a peer schedules durable object methods. Re-applying a schedule of
-  the same name from durare also clears a peer's three columns.
+  them NULL. A schedule with `object_name` set is not visible to durare: it
+  is not listed, fired, paused, resumed, updated or deleted, and applying a
+  schedule under its name is refused. `WorkflowSchedule` cannot say that a
+  schedule targets an object, so anything that read one would fire it as an
+  ordinary workflow of that name. Manage such a schedule with the SDK that
+  owns the object: it is absent from a durare executor's Conductor listing,
+  and pausing or resuming it there does nothing. One collision remains: a
+  schedule declared with `#[workflow(schedule = ...)]` is never stored, so if
+  an object's schedule has the same name, both SDKs fire under the same
+  per-tick ids and one of each pair loses. Give the two different names.
 - `enqueue_workflow()` (141) takes `object_name` and `object_id`, both or
   neither. The earlier signature is dropped, so one function remains.
 
