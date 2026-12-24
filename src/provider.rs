@@ -2578,7 +2578,17 @@ pub trait StateProvider: Send + Sync {
     /// `ENQUEUED → PENDING` claim admits exactly one runner). A claim that
     /// would push the attempt count past
     /// [`max_attempts`](RecoveryClaimRequest::max_attempts) instead parks the
-    /// row in `MAX_RECOVERY_ATTEMPTS_EXCEEDED` ([`RecoveryClaim::Parked`]).
+    /// row in `MAX_RECOVERY_ATTEMPTS_EXCEEDED` ([`RecoveryClaim::Parked`]),
+    /// stamping `completed_at` and clearing the start time: a parked run is
+    /// finished as far as retention and the completion filters go.
+    ///
+    /// A provider on the DBOS schema also moves `workflow_status.owner_xid`,
+    /// the token the other DBOS SDKs fence their writes on, wherever a run
+    /// leaves its execution: cleared by cancel, resume,
+    /// [`enqueue_existing`](Self::enqueue_existing), a parking or re-enqueueing
+    /// claim and [`set_workflow_status`](Self::set_workflow_status) to anything
+    /// but `PENDING`; replaced by a claim that keeps the run and by
+    /// [`dequeue_workflows`](Self::dequeue_workflows).
     async fn claim_for_recovery(&self, req: &RecoveryClaimRequest<'_>) -> Result<RecoveryClaim>;
 
     /// Create or adopt a child and checkpoint its canonical ID at the parent's

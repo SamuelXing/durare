@@ -522,10 +522,9 @@ impl PostgresProvider {
         };
         // Idempotent create: an existing id is left untouched.
         //
-        // `owner_xid` is a write-once creation token (the DBOS SDKs mint one
-        // per insert and never update it); it is stamped for cross-SDK schema
-        // parity but plays no part in this SDK's arbitration — the returned
-        // `created` flag is the equivalent "did this call create the row" test.
+        // `owner_xid` names the execution that owns the run; the other DBOS
+        // SDKs fence their writes on it (docs/schema.md). Whether this call
+        // created the row is the returned `created` flag.
         let created = sqlx::query(&format!(
             "INSERT INTO {workflow_status}
                  (workflow_uuid, name, inputs, status, executor_id, application_version,
@@ -1974,7 +1973,7 @@ impl PostgresProvider {
         sqlx::query(&format!(
             "{targets}UPDATE {workflow_status}
              SET status = $2, completed_at = $3, started_at_epoch_ms = NULL,
-                 queue_name = NULL, deduplication_id = NULL, updated_at = $3
+                 queue_name = NULL, deduplication_id = NULL, owner_xid = NULL, updated_at = $3
              WHERE {predicate} AND status NOT IN ($4, $5, $6)",
             workflow_status = self.tables.workflow_status
         ))
@@ -2002,6 +2001,7 @@ impl PostgresProvider {
             "UPDATE {workflow_status}
              SET status = $2, recovery_attempts = 0, workflow_deadline_epoch_ms = NULL,
                  deduplication_id = NULL, started_at_epoch_ms = NULL, completed_at = NULL,
+                 owner_xid = NULL,
                  updated_at = $3
              WHERE workflow_uuid = ANY($1) AND status NOT IN ($4, $5)
              RETURNING workflow_uuid",
@@ -2026,7 +2026,7 @@ impl PostgresProvider {
     ) -> Result<()> {
         sqlx::query(&format!(
             "UPDATE {workflow_status}
-             SET status = $2, queue_name = $3, executor_id = '',
+             SET status = $2, queue_name = $3, executor_id = '', owner_xid = NULL,
                  started_at_epoch_ms = NULL, updated_at = $4
              WHERE workflow_uuid = $1",
             workflow_status = self.tables.workflow_status
@@ -2327,6 +2327,7 @@ impl StateProvider for PostgresProvider {
                      error  = COALESCE($4, error),
                      completed_at = COALESCE($5, completed_at),
                      deduplication_id = CASE WHEN $7 THEN NULL ELSE deduplication_id END,
+                     owner_xid = CASE WHEN $2 = 'PENDING' THEN owner_xid ELSE NULL END,
                      updated_at = $6
                  WHERE workflow_uuid = $1{guard}
                  RETURNING workflow_uuid
@@ -2863,6 +2864,7 @@ impl StateProvider for PostgresProvider {
             "UPDATE {workflow_status}
              SET status = $1, executor_id = $2, application_version = $3,
                  started_at_epoch_ms = $4, rate_limited = $5, updated_at = $4,
+                 owner_xid = gen_random_uuid()::TEXT,
                  workflow_deadline_epoch_ms = CASE
                      WHEN workflow_timeout_ms IS NOT NULL AND workflow_deadline_epoch_ms IS NULL
                      THEN $4 + workflow_timeout_ms
@@ -3228,42 +3230,11 @@ impl StateProvider for PostgresProvider {
     }
 
     async fn cancel_workflow(&self, id: &str) -> Result<()> {
-        let now = Utc::now().timestamp_millis();
-        sqlx::query(&format!(
-            "UPDATE {workflow_status}
-             SET status = $2, completed_at = $3, started_at_epoch_ms = NULL,
-                 queue_name = NULL, deduplication_id = NULL, updated_at = $3
-             WHERE workflow_uuid = $1 AND status NOT IN ($4, $5, $6)",
-            workflow_status = self.tables.workflow_status
-        ))
-        .bind(id)
-        .bind(STATUS_CANCELLED)
-        .bind(now)
-        .bind(STATUS_SUCCESS)
-        .bind(STATUS_ERROR)
-        .bind(STATUS_CANCELLED)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        self.cancel_workflows(&[id.to_owned()]).await
     }
 
     async fn resume_workflow(&self, id: &str) -> Result<bool> {
-        let res = sqlx::query(&format!(
-            "UPDATE {workflow_status}
-             SET status = $2, recovery_attempts = 0, workflow_deadline_epoch_ms = NULL,
-                 deduplication_id = NULL, started_at_epoch_ms = NULL, completed_at = NULL,
-                 updated_at = $3
-             WHERE workflow_uuid = $1 AND status NOT IN ($4, $5)",
-            workflow_status = self.tables.workflow_status
-        ))
-        .bind(id)
-        .bind(STATUS_PENDING)
-        .bind(Utc::now().timestamp_millis())
-        .bind(STATUS_SUCCESS)
-        .bind(STATUS_ERROR)
-        .execute(&self.pool)
-        .await?;
-        Ok(res.rows_affected() > 0)
+        Ok(!self.resume_workflows(&[id.to_owned()]).await?.is_empty())
     }
 
     async fn enqueue_existing(&self, id: &str, queue: &str) -> Result<()> {
@@ -3552,7 +3523,8 @@ impl StateProvider for PostgresProvider {
             // This dispatch would exceed the cap: park the row instead.
             (
                 "status = 'MAX_RECOVERY_ATTEMPTS_EXCEEDED', recovery_attempts = recovery_attempts + 1,
-                 deduplication_id = NULL, updated_at = $4",
+                 deduplication_id = NULL, owner_xid = NULL, started_at_epoch_ms = NULL,
+                 completed_at = $4, updated_at = $4",
                 false,
             )
         } else if req.requeue {
@@ -3560,13 +3532,14 @@ impl StateProvider for PostgresProvider {
             // ENQUEUED → PENDING claim admits exactly one runner.
             (
                 "status = 'ENQUEUED', recovery_attempts = recovery_attempts + 1,
-                 started_at_epoch_ms = NULL, updated_at = $4",
+                 started_at_epoch_ms = NULL, updated_at = $4, owner_xid = NULL",
                 false,
             )
         } else {
             // Claim it for direct re-dispatch by this executor.
             (
-                "recovery_attempts = recovery_attempts + 1, executor_id = $5, updated_at = $4",
+                "recovery_attempts = recovery_attempts + 1, executor_id = $5,
+                 owner_xid = gen_random_uuid()::TEXT, updated_at = $4",
                 true,
             )
         };

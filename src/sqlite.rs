@@ -99,10 +99,9 @@ impl SqliteProvider {
         } else {
             "ON CONFLICT (workflow_uuid) DO NOTHING"
         };
-        // `owner_xid` is a write-once creation token (the DBOS SDKs mint one
-        // per insert and never update it); it is stamped for cross-SDK schema
-        // parity but plays no part in this SDK's arbitration — the returned
-        // `created` flag is the equivalent "did this call create the row" test.
+        // `owner_xid` names the execution that owns the run; the other DBOS
+        // SDKs fence their writes on it (docs/schema.md). Whether this call
+        // created the row is the returned `created` flag.
         let created = sqlx::query(&format!(
             "INSERT INTO workflow_status
                  (workflow_uuid, name, inputs, status, executor_id, application_version,
@@ -882,7 +881,7 @@ impl SqliteProvider {
         qb.push_bind(STATUS_CANCELLED)
             .push(", completed_at = ")
             .push_bind(now)
-            .push(", started_at_epoch_ms = NULL, queue_name = NULL, deduplication_id = NULL, updated_at = ")
+            .push(", started_at_epoch_ms = NULL, queue_name = NULL, deduplication_id = NULL, owner_xid = NULL, updated_at = ")
             .push_bind(now)
             .push(" WHERE workflow_uuid IN (");
         if options.cancel_children {
@@ -910,7 +909,7 @@ impl SqliteProvider {
         let mut qb: QueryBuilder<Sqlite> =
             QueryBuilder::new("UPDATE workflow_status SET status = ");
         qb.push_bind(STATUS_PENDING)
-            .push(", recovery_attempts = 0, workflow_deadline_epoch_ms = NULL, deduplication_id = NULL, started_at_epoch_ms = NULL, completed_at = NULL, updated_at = ")
+            .push(", recovery_attempts = 0, workflow_deadline_epoch_ms = NULL, deduplication_id = NULL, started_at_epoch_ms = NULL, completed_at = NULL, owner_xid = NULL, updated_at = ")
             .push_bind(now)
             .push(" WHERE workflow_uuid IN (");
         push_bind_list(&mut qb, ids);
@@ -933,7 +932,7 @@ impl SqliteProvider {
     ) -> Result<()> {
         sqlx::query(
             "UPDATE workflow_status
-             SET status = ?, queue_name = ?, executor_id = '',
+             SET status = ?, queue_name = ?, executor_id = '', owner_xid = NULL,
                  started_at_epoch_ms = NULL, updated_at = ?
              WHERE workflow_uuid = ?",
         )
@@ -1286,6 +1285,7 @@ impl StateProvider for SqliteProvider {
                  error  = COALESCE(?, error),
                  completed_at = COALESCE(?, completed_at),
                  deduplication_id = CASE WHEN ? THEN NULL ELSE deduplication_id END,
+                 owner_xid = CASE WHEN ? = 'PENDING' THEN owner_xid ELSE NULL END,
                  updated_at = ?
              WHERE workflow_uuid = ?{guard}",
         ))
@@ -1294,6 +1294,7 @@ impl StateProvider for SqliteProvider {
         .bind(error)
         .bind(completed)
         .bind(terminal)
+        .bind(status)
         .bind(now)
         .bind(id)
         .execute(&mut *tx)
@@ -1786,6 +1787,7 @@ impl StateProvider for SqliteProvider {
                 "UPDATE workflow_status
                  SET status = ?, executor_id = ?, application_version = ?,
                      started_at_epoch_ms = ?, rate_limited = ?, updated_at = ?,
+                     owner_xid = lower(hex(randomblob(16))),
                      workflow_deadline_epoch_ms = CASE
                          WHEN workflow_timeout_ms IS NOT NULL AND workflow_deadline_epoch_ms IS NULL
                          THEN ? + workflow_timeout_ms
@@ -2135,42 +2137,11 @@ impl StateProvider for SqliteProvider {
     }
 
     async fn cancel_workflow(&self, id: &str) -> Result<()> {
-        let now = Utc::now().timestamp_millis();
-        sqlx::query(
-            "UPDATE workflow_status
-             SET status = ?, completed_at = ?, started_at_epoch_ms = NULL,
-                 queue_name = NULL, deduplication_id = NULL, updated_at = ?
-             WHERE workflow_uuid = ? AND status NOT IN (?, ?, ?)",
-        )
-        .bind(STATUS_CANCELLED)
-        .bind(now)
-        .bind(now)
-        .bind(id)
-        .bind(crate::provider::STATUS_SUCCESS)
-        .bind(crate::provider::STATUS_ERROR)
-        .bind(STATUS_CANCELLED)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        self.cancel_workflows(&[id.to_owned()]).await
     }
 
     async fn resume_workflow(&self, id: &str) -> Result<bool> {
-        let now = Utc::now().timestamp_millis();
-        let res = sqlx::query(
-            "UPDATE workflow_status
-             SET status = ?, recovery_attempts = 0, workflow_deadline_epoch_ms = NULL,
-                 deduplication_id = NULL, started_at_epoch_ms = NULL, completed_at = NULL,
-                 updated_at = ?
-             WHERE workflow_uuid = ? AND status NOT IN (?, ?)",
-        )
-        .bind(STATUS_PENDING)
-        .bind(now)
-        .bind(id)
-        .bind(crate::provider::STATUS_SUCCESS)
-        .bind(crate::provider::STATUS_ERROR)
-        .execute(&self.pool)
-        .await?;
-        Ok(res.rows_affected() > 0)
+        Ok(!self.resume_workflows(&[id.to_owned()]).await?.is_empty())
     }
 
     async fn enqueue_existing(&self, id: &str, queue: &str) -> Result<()> {
@@ -2459,19 +2430,24 @@ impl StateProvider for SqliteProvider {
         let set = if attempts > req.max_attempts {
             // This dispatch would exceed the cap: park the row instead.
             "status = 'MAX_RECOVERY_ATTEMPTS_EXCEEDED', recovery_attempts = recovery_attempts + 1,
-             deduplication_id = NULL, updated_at = ?"
+             deduplication_id = NULL, owner_xid = NULL, started_at_epoch_ms = NULL,
+             completed_at = ?, updated_at = ?"
         } else if req.requeue {
             // Give the row back to its queue; the dispatcher's own atomic
             // ENQUEUED → PENDING claim admits exactly one runner.
             "status = 'ENQUEUED', recovery_attempts = recovery_attempts + 1,
-             started_at_epoch_ms = NULL, updated_at = ?"
+             started_at_epoch_ms = NULL, owner_xid = NULL, updated_at = ?"
         } else {
             // Claim it for direct re-dispatch by this executor.
-            "recovery_attempts = recovery_attempts + 1, executor_id = ?, updated_at = ?"
+            "recovery_attempts = recovery_attempts + 1, executor_id = ?,
+             owner_xid = lower(hex(randomblob(16))), updated_at = ?"
         };
         let sql = format!("UPDATE workflow_status SET {set} {cas}");
         let mut q = sqlx::query(&sql);
-        if attempts <= req.max_attempts && !req.requeue {
+        if attempts > req.max_attempts {
+            // The completion instant of a parked run.
+            q = q.bind(now);
+        } else if !req.requeue {
             q = q.bind(req.new_executor);
         }
         let res = q
