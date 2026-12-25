@@ -346,19 +346,27 @@ Most of them are for those SDKs' benefit and change nothing durare does:
 - `notifications.consumed_by_function_id` (121) is the step whose `recv` took
   a message. The reference SDKs' rewind deletes the messages the discarded
   steps consumed by it, so durare stamps it on every message it consumes.
-- `workflow_status.creator_xid` (123) and `workflow_status.suspend_key` (126)
-  are columns the reference SDKs write. durare does not write them; it reads
-  `suspend_key` when it sends.
+- `workflow_status.suspend_key` (126) is a column the reference SDKs write.
+  durare does not write it; it reads it when it sends.
 - `workflow_status.owner_xid` changed meaning with 123: it is the token of
   the execution that currently owns a run, and a reference SDK refuses a step
   or outcome write whose token is not the row's (NULL never matches). durare
-  keeps half of that protocol. Whenever it takes a run from its execution it
-  clears the token (cancel, resume, a recovery that re-enqueues or parks, the
-  outcome write) or replaces it (a dequeue claim, a recovery that keeps the
-  run), so a peer's execution has its writes refused. The other half is not
-  done: durare's own executions do not check the token. A durare execution
-  whose run a peer has recovered and claimed can still record steps and the
-  run's outcome, and that outcome write clears the peer's token (#281).
+  follows the same protocol on Postgres and SQLite:
+  - An execution gets a token when it takes a run: at the insert of a run
+    that starts out `PENDING` (where it is also the `creator_xid`), at a
+    dequeue claim, and at a recovery claim that keeps the run.
+  - Every step row the execution writes, and its outcome, land only while the
+    row still holds that token, and it starts a child only while it does. A
+    refused write records nothing: the execution stops there and waits for
+    the outcome the new owner records.
+  - Whenever durare takes a run from its execution it clears the token:
+    cancel, resume, a recovery that re-enqueues or parks, the outcome write.
+
+  Not fenced: a write made from outside the workflow's own execution (an
+  engine or client call, a task the body spawned), a transaction step's
+  commit on a separate application database, the effects of a step that was
+  already running when the run was taken, and anything on the in-memory
+  provider, which has no token.
 - `enqueue_workflow()` (113) stores the input in `workflow_input`, and
   `send_message()` (130) also wakes a `SUSPENDED` receiver.
 - A few versions do no work. 122 builds an index that 129 drops, so durare

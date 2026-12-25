@@ -398,23 +398,22 @@ impl sealed::Backend for PgDataSource {
     ) -> Result<bool> {
         // Fully qualified (when the minting provider's schema is known), so
         // nothing the body does to `search_path` can redirect the checkpoint.
-        let won = sqlx::query_scalar(&crate::postgres::insert_step(
+        let sql = crate::postgres::insert_step(
             &self.status_table,
             &self.checkpoint_table,
             "workflow_uuid, function_id, function_name, output, serialization,
              started_at_epoch_ms, completed_at_epoch_ms",
             false,
-        ))
-        .bind(workflow_id)
-        .bind(step_id)
-        .bind(name)
-        .bind(output)
-        .bind(serialization)
-        .bind(started_at_ms)
-        .bind(chrono::Utc::now().timestamp_millis())
-        .fetch_one(conn)
-        .await?;
-        crate::postgres::step_inserted(workflow_id, won)
+        );
+        let insert = sqlx::query_scalar(&sql)
+            .bind(workflow_id)
+            .bind(step_id)
+            .bind(name)
+            .bind(output)
+            .bind(serialization)
+            .bind(started_at_ms)
+            .bind(chrono::Utc::now().timestamp_millis());
+        crate::postgres::land_step(insert, conn, workflow_id).await
     }
 }
 
@@ -592,20 +591,18 @@ impl sealed::Backend for SqliteDataSource {
         serialization: &str,
         started_at_ms: i64,
     ) -> Result<bool> {
-        let rows = sqlx::query(&crate::sqlite::insert_step(
+        let sql = crate::sqlite::insert_step(
             "workflow_uuid, function_id, function_name, output, serialization,
              started_at_epoch_ms, completed_at_epoch_ms",
-        ))
-        .bind(workflow_id)
-        .bind(step_id)
-        .bind(name)
-        .bind(output)
-        .bind(serialization)
-        .bind(started_at_ms)
-        .bind(chrono::Utc::now().timestamp_millis())
-        .execute(&mut *conn)
-        .await?
-        .rows_affected();
-        crate::sqlite::step_inserted(conn, workflow_id, rows).await
+        );
+        let insert = sqlx::query(&sql)
+            .bind(workflow_id)
+            .bind(step_id)
+            .bind(name)
+            .bind(output)
+            .bind(serialization)
+            .bind(started_at_ms)
+            .bind(chrono::Utc::now().timestamp_millis());
+        crate::sqlite::land_step(insert, conn, workflow_id).await
     }
 }

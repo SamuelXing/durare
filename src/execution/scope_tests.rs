@@ -9,8 +9,8 @@ use std::task::Poll;
 
 #[tokio::test]
 async fn scope_identity_and_restoration_survive_pending_and_panics() {
-    let owner = Execution::new("same-id");
-    let other = Execution::new("same-id");
+    let owner = Execution::new("same-id", None);
+    let other = Execution::new("same-id", None);
     owner
         .scope(|| async {
             assert!(owner.check_placement("step").is_ok());
@@ -77,7 +77,7 @@ async fn move_async_call_after_first_poll(kind: u8) -> crate::Result<()> {
             })
             .await;
             drop(lease);
-            let another_run = Execution::new(ctx.workflow_id());
+            let another_run = Execution::new(ctx.workflow_id(), None);
             let error = another_run.scope(|| call).await.unwrap_err();
             assert_eq!(error.code(), ErrorCode::DurableCallOutsideExecution);
             assert_eq!(ctx.current_step_id(), if kind == 0 { 1 } else { 0 });

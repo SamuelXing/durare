@@ -273,6 +273,52 @@ pub(crate) fn is_observing() -> bool {
     OBSERVING.try_with(|_| ()).is_ok()
 }
 
+/// The token of one execution: the value a provider on the DBOS schema writes
+/// to `workflow_status.owner_xid` when the execution takes a run, and requires
+/// there before it lets the execution write for it.
+pub(crate) type OwnerToken = Arc<str>;
+
+/// A token no execution has held before.
+pub(crate) fn fresh_owner_token() -> OwnerToken {
+    uuid::Uuid::new_v4().to_string().into()
+}
+
+tokio::task_local! {
+    /// Set while the engine takes a run for an execution (see [`claiming`]).
+    static CLAIMING: OwnerToken;
+}
+
+/// Take a run for the execution that will hold `token`: an insert of a
+/// `PENDING` run, a dequeue, or a recovery claim made inside `claim` writes
+/// `token` as the run's owner. The token travels beside the call and not in
+/// it, so a provider written before tokens existed keeps its signatures; it
+/// simply fences nothing.
+pub(crate) async fn claiming<F: std::future::Future>(token: OwnerToken, claim: F) -> F::Output {
+    CLAIMING.scope(token, claim).await
+}
+
+/// The token a claim made now gives its run: the one [`claiming`] set, or a
+/// fresh one for a claim made outside it, which nobody will hold.
+#[cfg(any(feature = "postgres", feature = "sqlite"))]
+pub(crate) fn claim_token() -> OwnerToken {
+    CLAIMING
+        .try_with(Clone::clone)
+        .unwrap_or_else(|_| fresh_owner_token())
+}
+
+/// Refuses a write the calling execution makes for `workflow_id` once the
+/// run's token, read as `held` under a lock, is no longer the execution's. A
+/// missing row passes: the write that follows reports it.
+#[cfg(any(feature = "postgres", feature = "sqlite"))]
+pub(crate) fn still_owned(workflow_id: &str, held: Option<Option<String>>) -> Result<()> {
+    match (crate::execution::owner_of(workflow_id), held) {
+        (Some(mine), Some(held)) if held.as_deref() != Some(&*mine) => {
+            Err(Error::WorkflowConflict(workflow_id.to_owned()))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// How many workflows one garbage-collection `DELETE` may remove: collection
 /// over a large backlog runs as a sequence of short transactions of this size,
 /// so vacuum keeps up and the hot `workflow_status` table is never pinned by
@@ -2588,7 +2634,13 @@ pub trait StateProvider: Send + Sync {
     /// [`enqueue_existing`](Self::enqueue_existing), a parking or re-enqueueing
     /// claim and [`set_workflow_status`](Self::set_workflow_status) to anything
     /// but `PENDING`; replaced by a claim that keeps the run and by
-    /// [`dequeue_workflows`](Self::dequeue_workflows).
+    /// [`dequeue_workflows`](Self::dequeue_workflows). The built-in SQL
+    /// providers also write the token of the execution a claim is made for,
+    /// and refuse a step or outcome write that execution makes once the row
+    /// holds another. They learn which execution is calling from task-local
+    /// state, so a provider that wraps one of them must poll the inner call
+    /// on the calling task: moved to another task, a claim writes a token no
+    /// execution holds and the run never completes.
     async fn claim_for_recovery(&self, req: &RecoveryClaimRequest<'_>) -> Result<RecoveryClaim>;
 
     /// Create or adopt a child and checkpoint its canonical ID at the parent's

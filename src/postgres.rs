@@ -385,9 +385,14 @@ impl SystemTables {
 /// column. The run's row is locked against deletion until the insert commits,
 /// as the foreign key did before migration 112 dropped it, so a delete either sees the
 /// step or stops it. With `refresh`, an insert that lands also sets the run's
-/// `executor_id` to the parameter after the values. The statement yields NULL
-/// when the run is gone and otherwise whether the insert landed; read it with
-/// [`step_inserted`].
+/// `executor_id` to the parameter after the values. The last parameter is the
+/// token of the execution making the write, or NULL for a write no execution
+/// makes: with a token, the insert lands only while the run's `owner_xid` is
+/// that token. The row is read `FOR SHARE`: a hand-off's update of the token
+/// waits for the insert to commit, or the insert sees the hand-off, while the
+/// steps one workflow writes at once do not wait for each other. (The
+/// reference SDKs take `FOR NO KEY UPDATE` here, which would queue them.)
+/// Run the statement with [`land_step`], which supplies the token.
 pub(crate) fn insert_step(
     workflow_status: &str,
     operation_outputs: &str,
@@ -408,27 +413,75 @@ pub(crate) fn insert_step(
     } else {
         String::new()
     };
+    let owner = count + 1 + usize::from(!refresh.is_empty());
     format!(
         "WITH run AS (
-             SELECT 1 FROM {workflow_status} WHERE workflow_uuid = $1 FOR KEY SHARE
+             SELECT (${owner}::text IS NULL OR owner_xid IS NOT DISTINCT FROM ${owner}) AS owned
+             FROM {workflow_status} WHERE workflow_uuid = $1 FOR SHARE
          ),
          ins AS (
              INSERT INTO {operation_outputs} ({columns})
-             SELECT {values} FROM run
+             SELECT {values} FROM run WHERE owned
              ON CONFLICT (workflow_uuid, function_id) DO NOTHING
              RETURNING 1
          ){refresh}
-         SELECT CASE WHEN EXISTS (SELECT 1 FROM run)
-                     THEN EXISTS (SELECT 1 FROM ins) END",
+         SELECT (SELECT CASE WHEN NOT owned THEN {NOT_OWNER}
+                             WHEN EXISTS (SELECT 1 FROM ins) THEN {LANDED}
+                             ELSE {HELD} END
+                 FROM run)",
         values = values.join(", "),
     )
 }
 
-/// Whether an [`insert_step`] statement's insert
-/// landed; `false` means a row already holds the position. A run that no
-/// longer exists is [`Error::NonExistentWorkflow`].
-pub(crate) fn step_inserted(workflow_id: &str, won: Option<bool>) -> Result<bool> {
-    won.ok_or_else(|| Error::nonexistent_workflow(workflow_id))
+/// How many times a transaction the database rolled back to break a deadlock
+/// is attempted.
+const DEADLOCK_ATTEMPTS: u32 = 5;
+
+/// Run `transaction` again when the database rolled it back as a deadlock
+/// victim. For a step that holds its own run's row and then changes other
+/// runs' rows: two such steps, or one and a cancel of both rows, can take
+/// them in opposite orders. Nothing of a rolled-back attempt remains, so it
+/// is safe to make again.
+async fn retry_deadlock<T, F, Fut>(mut transaction: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    for _ in 1..DEADLOCK_ATTEMPTS {
+        match transaction().await {
+            Err(error) if error.is_tx_conflict() => {}
+            settled => return settled,
+        }
+    }
+    transaction().await
+}
+
+/// What an [`insert_step`] statement reports besides NULL.
+const LANDED: i32 = 1;
+const HELD: i32 = 0;
+const NOT_OWNER: i32 = -1;
+
+/// Run an [`insert_step`] statement whose values are bound, as a write for
+/// `workflow_id`, and report whether the insert landed; `false` means a row
+/// already holds the position. This binds the statement's last parameter, the
+/// token of the calling execution, so every step insert is fenced the same
+/// way and none can leave it out. A run that no longer exists is
+/// [`Error::NonExistentWorkflow`], and one the calling execution no longer
+/// owns is [`Error::WorkflowConflict`].
+pub(crate) async fn land_step<'q, 'e, E>(
+    insert: sqlx::query::QueryScalar<'q, Postgres, Option<i32>, sqlx::postgres::PgArguments>,
+    executor: E,
+    workflow_id: &str,
+) -> Result<bool>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    let owner = crate::execution::owner_of(workflow_id).map(|token| token.to_string());
+    match insert.bind(owner).fetch_one(executor).await? {
+        None => Err(Error::nonexistent_workflow(workflow_id)),
+        Some(NOT_OWNER) => Err(Error::WorkflowConflict(workflow_id.to_owned())),
+        Some(won) => Ok(won == LANDED),
+    }
 }
 
 /// `timeout` as Postgres can hold it: whole milliseconds in an `int`, where
@@ -522,9 +575,11 @@ impl PostgresProvider {
         };
         // Idempotent create: an existing id is left untouched.
         //
-        // `owner_xid` names the execution that owns the run; the other DBOS
-        // SDKs fence their writes on it (docs/schema.md). Whether this call
-        // created the row is the returned `created` flag.
+        // The token of this insert is the run's `creator_xid`, and its
+        // `owner_xid` too when the run starts out `PENDING`: the execution the
+        // caller starts for it then holds the token (docs/schema.md). A run
+        // inserted on a queue has no owner until a dequeue claims it. Whether
+        // this call created the row is the returned `created` flag.
         let created = sqlx::query(&format!(
             "INSERT INTO {workflow_status}
                  (workflow_uuid, name, inputs, status, executor_id, application_version,
@@ -532,9 +587,10 @@ impl PostgresProvider {
                   workflow_timeout_ms, workflow_deadline_epoch_ms, delay_until_epoch_ms,
                   authenticated_user, assumed_role, authenticated_roles, class_name, config_name,
                   serialization, created_at, updated_at, attributes, schedule_name,
-                  debounce_deadline_epoch_ms, is_debounced, owner_xid)
+                  debounce_deadline_epoch_ms, is_debounced, creator_xid, owner_xid)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
-                     $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, gen_random_uuid()::TEXT)
+                     $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27,
+                     CASE WHEN $4 = 'PENDING' THEN $27 END)
              {conflict}",
             workflow_status = self.tables.workflow_status
         ))
@@ -564,6 +620,7 @@ impl PostgresProvider {
         .bind(&s.schedule_name)
         .bind(s.debounce_deadline_ms)
         .bind(s.is_debounced)
+        .bind(&*crate::provider::claim_token())
         .execute(&mut *connection)
         .await
         .map_err(|e| dedup_or(e, s))?
@@ -1665,20 +1722,23 @@ impl PostgresProvider {
         output: &str,
         serialization: Option<&str>,
     ) -> Result<bool> {
-        let won = sqlx::query_scalar(&self.tables.insert_step(
-            "workflow_uuid, function_id, function_name, output, serialization,
+        let won = land_step(
+            sqlx::query_scalar(&self.tables.insert_step(
+                "workflow_uuid, function_id, function_name, output, serialization,
              completed_at_epoch_ms",
-            false,
-        ))
-        .bind(workflow_id)
-        .bind(seq)
-        .bind(step_name)
-        .bind(output)
-        .bind(serialization)
-        .bind(Utc::now().timestamp_millis())
-        .fetch_one(executor)
+                false,
+            ))
+            .bind(workflow_id)
+            .bind(seq)
+            .bind(step_name)
+            .bind(output)
+            .bind(serialization)
+            .bind(Utc::now().timestamp_millis()),
+            executor,
+            workflow_id,
+        )
         .await?;
-        step_inserted(workflow_id, won)
+        Ok(won)
     }
 
     /// [`checkpoint_on`](Self::checkpoint_on) with a null output: the record a
@@ -1753,14 +1813,14 @@ impl PostgresProvider {
         conn: &mut sqlx::PgConnection,
         workflow_id: &str,
     ) -> Result<()> {
-        sqlx::query(&format!(
-            "SELECT 1 FROM {workflow_status} WHERE workflow_uuid = $1 FOR NO KEY UPDATE",
+        let held: Option<Option<String>> = sqlx::query_scalar(&format!(
+            "SELECT owner_xid FROM {workflow_status} WHERE workflow_uuid = $1 FOR NO KEY UPDATE",
             workflow_status = self.tables.workflow_status
         ))
         .bind(workflow_id)
         .fetch_optional(&mut *conn)
         .await?;
-        Ok(())
+        crate::provider::still_owned(workflow_id, held)
     }
 
     /// [`StateProvider::insert_notifications`] in the transaction on `conn`,
@@ -2330,6 +2390,7 @@ impl StateProvider for PostgresProvider {
                      owner_xid = CASE WHEN $2 = 'PENDING' THEN owner_xid ELSE NULL END,
                      updated_at = $6
                  WHERE workflow_uuid = $1{guard}
+                   AND ($8::text IS NULL OR owner_xid = $8)
                  RETURNING workflow_uuid
              ),
              superseded AS (
@@ -2348,6 +2409,8 @@ impl StateProvider for PostgresProvider {
         .bind(completed)
         .bind(now)
         .bind(terminal)
+        // The execution writing its own outcome must still own the run.
+        .bind(crate::execution::owner_of(id).as_deref())
         .fetch_one(&self.pool)
         .await?;
         Ok(updated > 0)
@@ -2445,8 +2508,7 @@ impl StateProvider for PostgresProvider {
         if let Some(executor) = executor_id {
             insert = insert.bind(executor);
         }
-        let won = insert.fetch_one(&self.pool).await?;
-        let won = step_inserted(workflow_id, won)?;
+        let won = land_step(insert, &self.pool, workflow_id).await?;
 
         // Winning means the stored row is exactly this write — no read-back.
         if won {
@@ -2602,7 +2664,7 @@ impl StateProvider for PostgresProvider {
                         // the body's writes and the checkpoint commit atomically.
                         Ok(value) => {
                             let encoded = self.serializer.encode(&value)?;
-                            let won = sqlx::query_scalar(&self.tables.insert_step(
+                            let won = land_step(sqlx::query_scalar(&self.tables.insert_step(
                                 "workflow_uuid, function_id, function_name, output, serialization,
                                  started_at_epoch_ms, completed_at_epoch_ms",
                                 false,
@@ -2613,10 +2675,8 @@ impl StateProvider for PostgresProvider {
                             .bind(&encoded)
                             .bind(self.serializer.name())
                             .bind(started_at_ms)
-                            .bind(Utc::now().timestamp_millis())
-                            .fetch_one(&mut *tx)
-                            .await?;
-                            if !step_inserted(workflow_id, won)? {
+                            .bind(Utc::now().timestamp_millis()), &mut *tx, workflow_id).await?;
+                            if !won {
                                 // Another execution checkpointed this step while
                                 // this transaction was open. Committing would
                                 // apply the body's writes a second time: roll
@@ -2699,21 +2759,24 @@ impl StateProvider for PostgresProvider {
                 continue;
             }
             let encoded_err = serialize::encode_error(&self.serializer, &body_err)?;
-            let won = sqlx::query_scalar(&self.tables.insert_step(
-                "workflow_uuid, function_id, function_name, error, serialization,
+            let won = land_step(
+                sqlx::query_scalar(&self.tables.insert_step(
+                    "workflow_uuid, function_id, function_name, error, serialization,
                  started_at_epoch_ms, completed_at_epoch_ms",
-                false,
-            ))
-            .bind(workflow_id)
-            .bind(seq)
-            .bind(name)
-            .bind(&encoded_err)
-            .bind(self.serializer.name())
-            .bind(started_at_ms)
-            .bind(Utc::now().timestamp_millis())
-            .fetch_one(&self.pool)
+                    false,
+                ))
+                .bind(workflow_id)
+                .bind(seq)
+                .bind(name)
+                .bind(&encoded_err)
+                .bind(self.serializer.name())
+                .bind(started_at_ms)
+                .bind(Utc::now().timestamp_millis()),
+                &self.pool,
+                workflow_id,
+            )
             .await?;
-            if !step_inserted(workflow_id, won)? {
+            if !won {
                 // Another execution recorded this step first — commonly its
                 // success. An identical recorded failure still surfaces
                 // `body_err`; anything else is the rival's outcome, and this
@@ -2864,7 +2927,7 @@ impl StateProvider for PostgresProvider {
             "UPDATE {workflow_status}
              SET status = $1, executor_id = $2, application_version = $3,
                  started_at_epoch_ms = $4, rate_limited = $5, updated_at = $4,
-                 owner_xid = gen_random_uuid()::TEXT,
+                 owner_xid = $8,
                  workflow_deadline_epoch_ms = CASE
                      WHEN workflow_timeout_ms IS NOT NULL AND workflow_deadline_epoch_ms IS NULL
                      THEN $4 + workflow_timeout_ms
@@ -2884,6 +2947,7 @@ impl StateProvider for PostgresProvider {
         .bind(req.rate_limit_max.is_some())
         .bind(&ids)
         .bind(STATUS_ENQUEUED)
+        .bind(&*crate::provider::claim_token())
         .fetch_all(&mut *tx)
         .await?;
 
@@ -2949,13 +3013,16 @@ impl StateProvider for PostgresProvider {
         step_name: &str,
         rows: &[NotificationInsert],
     ) -> Result<()> {
-        let tx = self.pool.begin_with(READ_COMMITTED_BEGIN).await?;
-        let Some(mut tx) = self.claim_step(tx, workflow_id, seq, step_name).await? else {
-            return Ok(());
-        };
-        self.insert_notifications_on(&mut tx, rows).await?;
-        tx.commit().await?;
-        Ok(())
+        retry_deadlock(|| async move {
+            let tx = self.pool.begin_with(READ_COMMITTED_BEGIN).await?;
+            let Some(mut tx) = self.claim_step(tx, workflow_id, seq, step_name).await? else {
+                return Ok(());
+            };
+            self.insert_notifications_on(&mut tx, rows).await?;
+            tx.commit().await?;
+            Ok(())
+        })
+        .await
     }
 
     async fn consume_notification(
@@ -3416,14 +3483,17 @@ impl StateProvider for PostgresProvider {
         id: &str,
         attributes: Option<&serde_json::Map<String, Value>>,
     ) -> Result<()> {
-        let tx = self.pool.begin().await?;
-        let Some(mut tx) = self.claim_step(tx, workflow_id, seq, step_name).await? else {
-            return Ok(());
-        };
-        self.set_workflow_attributes_on(&mut *tx, id, attributes)
-            .await?;
-        tx.commit().await?;
-        Ok(())
+        retry_deadlock(|| async move {
+            let tx = self.pool.begin().await?;
+            let Some(mut tx) = self.claim_step(tx, workflow_id, seq, step_name).await? else {
+                return Ok(());
+            };
+            self.set_workflow_attributes_on(&mut *tx, id, attributes)
+                .await?;
+            tx.commit().await?;
+            Ok(())
+        })
+        .await
     }
 
     async fn fork_workflow(&self, params: &ForkParams) -> Result<()> {
@@ -3448,65 +3518,68 @@ impl StateProvider for PostgresProvider {
         step_name: &str,
         call: &ManagementCall,
     ) -> Result<Value> {
-        let tx = self.pool.begin_with(READ_COMMITTED_BEGIN).await?;
-        // The checkpoint goes in first: a second execution at this position
-        // waits on it here, before it can repeat the change.
-        let mut tx = match self
-            .claim_step_or_recorded(tx, workflow_id, seq, step_name)
-            .await?
-        {
-            Ok(tx) => tx,
-            Err(recorded) => return Ok(recorded),
-        };
-        let output = match call {
-            ManagementCall::Cancel { ids, options } => {
-                self.cancel_workflows_on(&mut *tx, ids, *options).await?;
-                Value::Null
-            }
-            ManagementCall::Resume { ids, queue } => {
-                for id in self.resume_workflows_on(&mut *tx, ids).await? {
-                    self.enqueue_existing_on(&mut *tx, &id, queue).await?;
+        retry_deadlock(|| async move {
+            let tx = self.pool.begin_with(READ_COMMITTED_BEGIN).await?;
+            // The checkpoint goes in first: a second execution at this position
+            // waits on it here, before it can repeat the change.
+            let mut tx = match self
+                .claim_step_or_recorded(tx, workflow_id, seq, step_name)
+                .await?
+            {
+                Ok(tx) => tx,
+                Err(recorded) => return Ok(recorded),
+            };
+            let output = match call {
+                ManagementCall::Cancel { ids, options } => {
+                    self.cancel_workflows_on(&mut *tx, ids, *options).await?;
+                    Value::Null
                 }
-                let existing: Vec<String> = sqlx::query_scalar(&format!(
-                    "SELECT workflow_uuid FROM {workflow_status} WHERE workflow_uuid = ANY($1)",
-                    workflow_status = self.tables.workflow_status
-                ))
-                .bind(ids)
-                .fetch_all(&mut *tx)
-                .await?;
-                ManagementCall::found(ids, &existing)
-            }
-            ManagementCall::Fork { params, timeout_ms } => {
-                self.fork_workflow_on(&mut tx, params, *timeout_ms).await?;
-                Value::String(params.new_id.clone())
-            }
-            ManagementCall::Delete {
-                ids,
-                delete_children,
-            } => {
-                self.delete_workflows_on(&mut tx, ids, *delete_children)
+                ManagementCall::Resume { ids, queue } => {
+                    for id in self.resume_workflows_on(&mut *tx, ids).await? {
+                        self.enqueue_existing_on(&mut *tx, &id, queue).await?;
+                    }
+                    let existing: Vec<String> = sqlx::query_scalar(&format!(
+                        "SELECT workflow_uuid FROM {workflow_status} WHERE workflow_uuid = ANY($1)",
+                        workflow_status = self.tables.workflow_status
+                    ))
+                    .bind(ids)
+                    .fetch_all(&mut *tx)
                     .await?;
-                Value::Null
+                    ManagementCall::found(ids, &existing)
+                }
+                ManagementCall::Fork { params, timeout_ms } => {
+                    self.fork_workflow_on(&mut tx, params, *timeout_ms).await?;
+                    Value::String(params.new_id.clone())
+                }
+                ManagementCall::Delete {
+                    ids,
+                    delete_children,
+                } => {
+                    self.delete_workflows_on(&mut tx, ids, *delete_children)
+                        .await?;
+                    Value::Null
+                }
+                ManagementCall::SetDelay { id, delay_until_ms } => Value::Bool(
+                    self.set_workflow_delay_on(&mut *tx, id, *delay_until_ms)
+                        .await?,
+                ),
+            };
+            if !output.is_null() {
+                sqlx::query(&format!(
+                    "UPDATE {operation_outputs} SET output = $3
+                     WHERE workflow_uuid = $1 AND function_id = $2",
+                    operation_outputs = self.tables.operation_outputs
+                ))
+                .bind(workflow_id)
+                .bind(seq)
+                .bind(self.serializer.encode(&output)?)
+                .execute(&mut *tx)
+                .await?;
             }
-            ManagementCall::SetDelay { id, delay_until_ms } => Value::Bool(
-                self.set_workflow_delay_on(&mut *tx, id, *delay_until_ms)
-                    .await?,
-            ),
-        };
-        if !output.is_null() {
-            sqlx::query(&format!(
-                "UPDATE {operation_outputs} SET output = $3
-                 WHERE workflow_uuid = $1 AND function_id = $2",
-                operation_outputs = self.tables.operation_outputs
-            ))
-            .bind(workflow_id)
-            .bind(seq)
-            .bind(self.serializer.encode(&output)?)
-            .execute(&mut *tx)
-            .await?;
-        }
-        tx.commit().await?;
-        Ok(output)
+            tx.commit().await?;
+            Ok(output)
+        })
+        .await
     }
 
     async fn claim_for_recovery(&self, req: &RecoveryClaimRequest<'_>) -> Result<RecoveryClaim> {
@@ -3539,7 +3612,7 @@ impl StateProvider for PostgresProvider {
             // Claim it for direct re-dispatch by this executor.
             (
                 "recovery_attempts = recovery_attempts + 1, executor_id = $5,
-                 owner_xid = gen_random_uuid()::TEXT, updated_at = $4",
+                 owner_xid = $6, updated_at = $4",
                 true,
             )
         };
@@ -3552,8 +3625,9 @@ impl StateProvider for PostgresProvider {
             .bind(req.expected_executor)
             .bind(req.expected_attempts)
             .bind(now);
+        let owner = crate::provider::claim_token();
         if needs_executor {
-            q = q.bind(req.new_executor);
+            q = q.bind(req.new_executor).bind(&*owner);
         }
         let res = q.execute(&self.pool).await?;
         if res.rows_affected() == 0 {
@@ -3577,13 +3651,15 @@ impl StateProvider for PostgresProvider {
     ) -> Result<Option<crate::provider::ChildInsert>> {
         let mut tx = self.pool.begin().await?;
         let parent = sqlx::query(&format!(
-            "SELECT status FROM {workflow_status} WHERE workflow_uuid = $1 FOR UPDATE",
+            "SELECT status, owner_xid FROM {workflow_status} WHERE workflow_uuid = $1 FOR UPDATE",
             workflow_status = self.tables.workflow_status
         ))
         .bind(parent_id)
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| Error::nonexistent_workflow(parent_id))?;
+        // A parent taken from the calling execution starts no child.
+        crate::provider::still_owned(parent_id, Some(parent.get("owner_xid")))?;
         if let Some(step) = sqlx::query(&format!(
             "SELECT function_name, child_workflow_id FROM {operation_outputs}
              WHERE workflow_uuid = $1 AND function_id = $2",
@@ -3668,17 +3744,19 @@ impl StateProvider for PostgresProvider {
         name: &str,
         child_id: &str,
     ) -> Result<()> {
-        let won = sqlx::query_scalar(&self.tables.insert_step(
-            "workflow_uuid, function_id, function_name, child_workflow_id",
-            false,
-        ))
-        .bind(parent_id)
-        .bind(seq)
-        .bind(name)
-        .bind(child_id)
-        .fetch_one(&self.pool)
+        land_step(
+            sqlx::query_scalar(&self.tables.insert_step(
+                "workflow_uuid, function_id, function_name, child_workflow_id",
+                false,
+            ))
+            .bind(parent_id)
+            .bind(seq)
+            .bind(name)
+            .bind(child_id),
+            &self.pool,
+            parent_id,
+        )
         .await?;
-        step_inserted(parent_id, won)?;
         Ok(())
     }
 
@@ -3754,17 +3832,19 @@ impl StateProvider for PostgresProvider {
     }
 
     async fn record_patch(&self, workflow_id: &str, seq: i32, name: &str) -> Result<()> {
-        let won = sqlx::query_scalar(
-            &self
-                .tables
-                .insert_step("workflow_uuid, function_id, function_name", false),
+        land_step(
+            sqlx::query_scalar(
+                &self
+                    .tables
+                    .insert_step("workflow_uuid, function_id, function_name", false),
+            )
+            .bind(workflow_id)
+            .bind(seq)
+            .bind(name),
+            &self.pool,
+            workflow_id,
         )
-        .bind(workflow_id)
-        .bind(seq)
-        .bind(name)
-        .fetch_one(&self.pool)
         .await?;
-        step_inserted(workflow_id, won)?;
         Ok(())
     }
 

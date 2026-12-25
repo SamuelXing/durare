@@ -99,9 +99,8 @@ impl SqliteProvider {
         } else {
             "ON CONFLICT (workflow_uuid) DO NOTHING"
         };
-        // `owner_xid` names the execution that owns the run; the other DBOS
-        // SDKs fence their writes on it (docs/schema.md). Whether this call
-        // created the row is the returned `created` flag.
+        // The token of this insert is the run's `creator_xid`, and its
+        // `owner_xid` too when the run starts out `PENDING`, as on Postgres.
         let created = sqlx::query(&format!(
             "INSERT INTO workflow_status
                  (workflow_uuid, name, inputs, status, executor_id, application_version,
@@ -109,9 +108,10 @@ impl SqliteProvider {
                   workflow_timeout_ms, workflow_deadline_epoch_ms, delay_until_epoch_ms,
                   authenticated_user, assumed_role, authenticated_roles, class_name, config_name,
                   serialization, created_at, updated_at, attributes, schedule_name,
-                  debounce_deadline_epoch_ms, is_debounced, owner_xid)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                     lower(hex(randomblob(16))))
+                  debounce_deadline_epoch_ms, is_debounced, creator_xid, owner_xid)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
+                     ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27,
+                     CASE WHEN ?4 = 'PENDING' THEN ?27 END)
              {conflict}",
         ))
         .bind(&s.id)
@@ -140,6 +140,7 @@ impl SqliteProvider {
         .bind(&s.schedule_name)
         .bind(s.debounce_deadline_ms)
         .bind(s.is_debounced)
+        .bind(&*crate::provider::claim_token())
         .execute(&mut *connection)
         .await
         .map_err(|e| dedup_or(e, s))?
@@ -429,20 +430,22 @@ impl SqliteProvider {
         output: &str,
         serialization: Option<&str>,
     ) -> Result<bool> {
-        let inserted = sqlx::query(&insert_step(
-            "workflow_uuid, function_id, function_name, output, serialization,
+        let inserted = land_step(
+            sqlx::query(&insert_step(
+                "workflow_uuid, function_id, function_name, output, serialization,
              completed_at_epoch_ms",
-        ))
-        .bind(workflow_id)
-        .bind(seq)
-        .bind(step_name)
-        .bind(output)
-        .bind(serialization)
-        .bind(Utc::now().timestamp_millis())
-        .execute(&mut *conn)
-        .await?
-        .rows_affected();
-        step_inserted(conn, workflow_id, inserted).await
+            ))
+            .bind(workflow_id)
+            .bind(seq)
+            .bind(step_name)
+            .bind(output)
+            .bind(serialization)
+            .bind(Utc::now().timestamp_millis()),
+            &mut *conn,
+            workflow_id,
+        )
+        .await?;
+        Ok(inserted)
     }
 
     /// [`checkpoint_on`](Self::checkpoint_on) with a null output: the record a
@@ -514,11 +517,12 @@ impl SqliteProvider {
         conn: &mut sqlx::SqliteConnection,
         workflow_id: &str,
     ) -> Result<()> {
-        sqlx::query("SELECT 1 FROM workflow_status WHERE workflow_uuid = ?")
-            .bind(workflow_id)
-            .fetch_optional(&mut *conn)
-            .await?;
-        Ok(())
+        let held: Option<Option<String>> =
+            sqlx::query_scalar("SELECT owner_xid FROM workflow_status WHERE workflow_uuid = ?")
+                .bind(workflow_id)
+                .fetch_optional(&mut *conn)
+                .await?;
+        crate::provider::still_owned(workflow_id, held)
     }
 
     /// [`StateProvider::insert_notifications`] in the transaction on `conn`,
@@ -1287,7 +1291,7 @@ impl StateProvider for SqliteProvider {
                  deduplication_id = CASE WHEN ? THEN NULL ELSE deduplication_id END,
                  owner_xid = CASE WHEN ? = 'PENDING' THEN owner_xid ELSE NULL END,
                  updated_at = ?
-             WHERE workflow_uuid = ?{guard}",
+             WHERE workflow_uuid = ?{guard} AND (?9 IS NULL OR owner_xid = ?9)",
         ))
         .bind(status)
         .bind(&output_str)
@@ -1297,6 +1301,8 @@ impl StateProvider for SqliteProvider {
         .bind(status)
         .bind(now)
         .bind(id)
+        // The execution writing its own outcome must still own the run.
+        .bind(crate::execution::owner_of(id).as_deref())
         .execute(&mut *tx)
         .await?;
         let updated = res.rows_affected() > 0;
@@ -1376,22 +1382,26 @@ impl StateProvider for SqliteProvider {
             Some(e) => (None, Some(e.to_string())),
             None => (Some(self.serializer.encode(&value)?), None),
         };
-        let won = sqlx::query(&insert_step(
-            "workflow_uuid, function_id, function_name, output, error, serialization,
+        let won = {
+            let mut conn = self.pool.acquire().await?;
+            land_step(
+                sqlx::query(&insert_step(
+                    "workflow_uuid, function_id, function_name, output, error, serialization,
              started_at_epoch_ms, completed_at_epoch_ms",
-        ))
-        .bind(workflow_id)
-        .bind(seq)
-        .bind(name)
-        .bind(&output_col)
-        .bind(&error_col)
-        .bind(self.serializer.name())
-        .bind(started_at_ms)
-        .bind(completed_at_ms)
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
-        let won = step_inserted(&self.pool, workflow_id, won).await?;
+                ))
+                .bind(workflow_id)
+                .bind(seq)
+                .bind(name)
+                .bind(&output_col)
+                .bind(&error_col)
+                .bind(self.serializer.name())
+                .bind(started_at_ms)
+                .bind(completed_at_ms),
+                &mut conn,
+                workflow_id,
+            )
+            .await?
+        };
 
         // Winning the checkpoint proves this executor is the one actually
         // running the workflow; refresh the row's executor_id so it reports
@@ -1555,7 +1565,7 @@ impl StateProvider for SqliteProvider {
                         // the body's writes and the checkpoint commit atomically.
                         Ok(value) => {
                             let encoded = self.serializer.encode(&value)?;
-                            let won = sqlx::query(&insert_step(
+                            let won = land_step(sqlx::query(&insert_step(
                                 "workflow_uuid, function_id, function_name, output, serialization,
                                  started_at_epoch_ms, completed_at_epoch_ms",
                             ))
@@ -1565,11 +1575,8 @@ impl StateProvider for SqliteProvider {
                             .bind(&encoded)
                             .bind(self.serializer.name())
                             .bind(started_at_ms)
-                            .bind(Utc::now().timestamp_millis())
-                            .execute(&mut *tx)
-                            .await?
-                            .rows_affected();
-                            if !step_inserted(&mut *tx, workflow_id, won).await? {
+                            .bind(Utc::now().timestamp_millis()), &mut tx, workflow_id).await?;
+                            if !won {
                                 // Another execution checkpointed this step while
                                 // this transaction was open. Committing would
                                 // apply the body's writes a second time: roll
@@ -1650,21 +1657,26 @@ impl StateProvider for SqliteProvider {
                 continue;
             }
             let encoded_err = serialize::encode_error(&self.serializer, &body_err)?;
-            let won = sqlx::query(&insert_step(
-                "workflow_uuid, function_id, function_name, error, serialization,
+            let won = {
+                let mut conn = self.pool.acquire().await?;
+                land_step(
+                    sqlx::query(&insert_step(
+                        "workflow_uuid, function_id, function_name, error, serialization,
                  started_at_epoch_ms, completed_at_epoch_ms",
-            ))
-            .bind(workflow_id)
-            .bind(seq)
-            .bind(name)
-            .bind(&encoded_err)
-            .bind(self.serializer.name())
-            .bind(started_at_ms)
-            .bind(Utc::now().timestamp_millis())
-            .execute(&self.pool)
-            .await?
-            .rows_affected();
-            if !step_inserted(&self.pool, workflow_id, won).await? {
+                    ))
+                    .bind(workflow_id)
+                    .bind(seq)
+                    .bind(name)
+                    .bind(&encoded_err)
+                    .bind(self.serializer.name())
+                    .bind(started_at_ms)
+                    .bind(Utc::now().timestamp_millis()),
+                    &mut conn,
+                    workflow_id,
+                )
+                .await?
+            };
+            if !won {
                 // Another execution recorded this step first — commonly its
                 // success. An identical recorded failure still surfaces
                 // `body_err`; anything else is the rival's outcome, and this
@@ -1781,13 +1793,14 @@ impl StateProvider for SqliteProvider {
         let ids: Vec<String> = q.bind(max_tasks).fetch_all(&mut *tx).await?;
 
         let rate_limited = req.rate_limit_max.is_some();
+        let owner = crate::provider::claim_token();
         let mut claimed = Vec::with_capacity(ids.len());
         for id in &ids {
             let row = sqlx::query(&format!(
                 "UPDATE workflow_status
                  SET status = ?, executor_id = ?, application_version = ?,
                      started_at_epoch_ms = ?, rate_limited = ?, updated_at = ?,
-                     owner_xid = lower(hex(randomblob(16))),
+                     owner_xid = ?,
                      workflow_deadline_epoch_ms = CASE
                          WHEN workflow_timeout_ms IS NOT NULL AND workflow_deadline_epoch_ms IS NULL
                          THEN ? + workflow_timeout_ms
@@ -1804,6 +1817,7 @@ impl StateProvider for SqliteProvider {
             .bind(now_ms)
             .bind(rate_limited)
             .bind(now_ms)
+            .bind(&*owner)
             .bind(now_ms)
             .bind(id)
             .bind(STATUS_ENQUEUED)
@@ -2440,15 +2454,16 @@ impl StateProvider for SqliteProvider {
         } else {
             // Claim it for direct re-dispatch by this executor.
             "recovery_attempts = recovery_attempts + 1, executor_id = ?,
-             owner_xid = lower(hex(randomblob(16))), updated_at = ?"
+             owner_xid = ?, updated_at = ?"
         };
         let sql = format!("UPDATE workflow_status SET {set} {cas}");
+        let owner = crate::provider::claim_token();
         let mut q = sqlx::query(&sql);
         if attempts > req.max_attempts {
             // The completion instant of a parked run.
             q = q.bind(now);
         } else if !req.requeue {
-            q = q.bind(req.new_executor);
+            q = q.bind(req.new_executor).bind(&*owner);
         }
         let res = q
             .bind(now)
@@ -2478,11 +2493,14 @@ impl StateProvider for SqliteProvider {
         return_existing: bool,
     ) -> Result<Option<crate::provider::ChildInsert>> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let parent = sqlx::query("SELECT status FROM workflow_status WHERE workflow_uuid = ?")
-            .bind(parent_id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or_else(|| Error::nonexistent_workflow(parent_id))?;
+        let parent =
+            sqlx::query("SELECT status, owner_xid FROM workflow_status WHERE workflow_uuid = ?")
+                .bind(parent_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| Error::nonexistent_workflow(parent_id))?;
+        // A parent taken from the calling execution starts no child.
+        crate::provider::still_owned(parent_id, Some(parent.get("owner_xid")))?;
         if let Some(step) = sqlx::query(
             "SELECT function_name, child_workflow_id FROM operation_outputs
              WHERE workflow_uuid = ? AND function_id = ?",
@@ -2551,17 +2569,21 @@ impl StateProvider for SqliteProvider {
         name: &str,
         child_id: &str,
     ) -> Result<()> {
-        let won = sqlx::query(&insert_step(
-            "workflow_uuid, function_id, function_name, child_workflow_id",
-        ))
-        .bind(parent_id)
-        .bind(seq)
-        .bind(name)
-        .bind(child_id)
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
-        step_inserted(&self.pool, parent_id, won).await?;
+        {
+            let mut conn = self.pool.acquire().await?;
+            land_step(
+                sqlx::query(&insert_step(
+                    "workflow_uuid, function_id, function_name, child_workflow_id",
+                ))
+                .bind(parent_id)
+                .bind(seq)
+                .bind(name)
+                .bind(child_id),
+                &mut conn,
+                parent_id,
+            )
+            .await?;
+        }
         Ok(())
     }
 
@@ -2629,14 +2651,18 @@ impl StateProvider for SqliteProvider {
     }
 
     async fn record_patch(&self, workflow_id: &str, seq: i32, name: &str) -> Result<()> {
-        let won = sqlx::query(&insert_step("workflow_uuid, function_id, function_name"))
-            .bind(workflow_id)
-            .bind(seq)
-            .bind(name)
-            .execute(&self.pool)
-            .await?
-            .rows_affected();
-        step_inserted(&self.pool, workflow_id, won).await?;
+        {
+            let mut conn = self.pool.acquire().await?;
+            land_step(
+                sqlx::query(&insert_step("workflow_uuid, function_id, function_name"))
+                    .bind(workflow_id)
+                    .bind(seq)
+                    .bind(name),
+                &mut conn,
+                workflow_id,
+            )
+            .await?;
+        }
         Ok(())
     }
 
@@ -3464,42 +3490,56 @@ fn row_to_step(serializer: &Serializer, row: &sqlx::sqlite::SqliteRow) -> Result
 
 /// A step insert into `columns` for the run `?1`, written only while the run
 /// exists: migration 112 dropped the foreign key that used to refuse it. The values are
-/// `?1` onwards, one per column. Read the rows it wrote with
-/// [`step_inserted`].
+/// `?1` onwards, one per column, and then the token of the execution making
+/// the write, or NULL for a write no execution makes: with a token, the
+/// insert lands only while the run's `owner_xid` is that token. Run the
+/// statement with [`land_step`], which supplies the token.
 pub(crate) fn insert_step(columns: &str) -> String {
-    let values: Vec<String> = (1..=columns.split(',').count())
-        .map(|n| format!("?{n}"))
-        .collect();
+    let count = columns.split(',').count();
+    let values: Vec<String> = (1..=count).map(|n| format!("?{n}")).collect();
+    let owner = count + 1;
     format!(
         "INSERT INTO operation_outputs ({columns})
          SELECT {values}
-         WHERE EXISTS (SELECT 1 FROM workflow_status WHERE workflow_uuid = ?1)
+         WHERE EXISTS (SELECT 1 FROM workflow_status
+                       WHERE workflow_uuid = ?1 AND (?{owner} IS NULL OR owner_xid = ?{owner}))
          ON CONFLICT (workflow_uuid, function_id) DO NOTHING",
         values = values.join(", ")
     )
 }
 
-/// Whether an [`insert_step`] statement that wrote `rows` rows landed;
-/// `false` means a row already holds the position. A run that no longer
-/// exists is [`Error::NonExistentWorkflow`].
-pub(crate) async fn step_inserted<'e, E: sqlx::SqliteExecutor<'e>>(
-    executor: E,
+/// Run an [`insert_step`] statement whose values are bound, as a write for
+/// `workflow_id`, and report whether the insert landed; `false` means a row
+/// already holds the position. This binds the statement's last parameter, the
+/// token of the calling execution: SQLite reads a parameter nobody bound as
+/// NULL, which here would mean "not fenced", so no caller binds it itself. A
+/// run that no longer exists is [`Error::NonExistentWorkflow`], and one the
+/// calling execution no longer owns is [`Error::WorkflowConflict`].
+pub(crate) async fn land_step<'q>(
+    insert: sqlx::query::Query<'q, Sqlite, sqlx::sqlite::SqliteArguments<'q>>,
+    conn: &mut sqlx::SqliteConnection,
     workflow_id: &str,
-    rows: u64,
 ) -> Result<bool> {
-    if rows > 0 {
+    let owner = crate::execution::owner_of(workflow_id).map(|token| token.to_string());
+    if insert
+        .bind(owner)
+        .execute(&mut *conn)
+        .await?
+        .rows_affected()
+        > 0
+    {
         return Ok(true);
     }
-    let exists: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM workflow_status WHERE workflow_uuid = ?)")
+    let held: Option<Option<String>> =
+        sqlx::query_scalar("SELECT owner_xid FROM workflow_status WHERE workflow_uuid = ?")
             .bind(workflow_id)
-            .fetch_one(executor)
+            .fetch_optional(&mut *conn)
             .await?;
-    if exists {
-        Ok(false)
-    } else {
-        Err(Error::nonexistent_workflow(workflow_id))
+    if held.is_none() {
+        return Err(Error::nonexistent_workflow(workflow_id));
     }
+    crate::provider::still_owned(workflow_id, held)?;
+    Ok(false)
 }
 
 /// Deletes what hangs off the runs `ids` names without a foreign key, for a
