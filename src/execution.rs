@@ -1,6 +1,7 @@
 //! Per-execution identity and storage-failure channel. Placement checks prevent
 //! using a context outside its handler; the failure latch separately prevents
 //! catching a storage error from authorizing more work or a terminal write.
+use crate::provider::OwnerToken;
 use crate::{Error, Result};
 use std::sync::{Arc, OnceLock};
 use tokio::sync::Notify;
@@ -11,7 +12,15 @@ pub(crate) struct Execution(Arc<Inner>);
 #[derive(Default)]
 struct Inner {
     workflow_id: String,
+    /// The token this execution took its run with. `None` for an execution
+    /// that took none: a replay verification, or a run on a provider that
+    /// keeps no token.
+    owner: Option<OwnerToken>,
     failure: OnceLock<Arc<Error>>,
+    /// Set once storage has refused a write because another execution owns
+    /// the run. Unlike `failure` it asks for no recovery: the run is in other
+    /// hands, and this execution only waits for its outcome.
+    superseded: std::sync::atomic::AtomicBool,
     changed: Notify,
 }
 
@@ -20,9 +29,12 @@ tokio::task_local! {
 }
 
 impl Execution {
-    pub(crate) fn new(workflow_id: &str) -> Self {
+    /// An execution of `workflow_id` that took its run with `owner`, if it
+    /// took one.
+    pub(crate) fn new(workflow_id: &str, owner: Option<OwnerToken>) -> Self {
         Self(Arc::new(Inner {
             workflow_id: workflow_id.to_owned(),
+            owner,
             ..Inner::default()
         }))
     }
@@ -58,22 +70,41 @@ impl Execution {
     }
 
     pub(crate) fn check(&self) -> Result<()> {
+        if self.superseded() {
+            return Err(Error::WorkflowConflict(self.0.workflow_id.clone()));
+        }
         match self.0.failure.get() {
             Some(error) => Err(Error::RecoveryRequired(error.clone())),
             None => Ok(()),
         }
     }
 
+    /// Whether another execution has taken this one's run. Checked before a
+    /// failure is settled: a superseded execution must not claim the run back.
+    pub(crate) fn superseded(&self) -> bool {
+        self.0.superseded.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Classify only a provider/storage result, never a user body result.
     /// Providers also return semantic rejections (missing destination, closed
     /// stream, unsupported operation); those remain ordinary catchable errors.
-    /// The exception is this execution's own run being gone: nothing it does
-    /// can be recorded any more, so it stops instead of running on.
+    /// The exceptions are this execution's own run being gone or taken by
+    /// another execution: nothing it does can be recorded any more, so it
+    /// stops instead of running on.
     pub(crate) fn record(&self, error: Error) -> Error {
         match provider_error(error) {
             interruption @ Error::RecoveryRequired(_) => self.interrupt(interruption),
             Error::NonExistentWorkflow(id) if id == self.0.workflow_id => {
                 self.interrupt(Error::NonExistentWorkflow(id))
+            }
+            // The run is another execution's now. A body that caught this
+            // would go on running steps none of which can be recorded.
+            Error::WorkflowConflict(id) if id == self.0.workflow_id => {
+                self.0
+                    .superseded
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                self.0.changed.notify_one();
+                Error::WorkflowConflict(id)
             }
             rejection => rejection,
         }
@@ -121,6 +152,22 @@ impl Execution {
             changed.await;
         }
     }
+}
+
+/// The token the current execution must still hold to write for
+/// `workflow_id`: its own, when the call is made from inside the execution of
+/// that workflow. `None` anywhere else (an engine or client call, a spawned
+/// task, another workflow's execution), where a write is not fenced.
+#[cfg(any(feature = "postgres", feature = "sqlite"))]
+pub(crate) fn owner_of(workflow_id: &str) -> Option<OwnerToken> {
+    CURRENT_EXECUTION
+        .try_with(|current| {
+            (current.0.workflow_id == workflow_id)
+                .then(|| current.0.owner.clone())
+                .flatten()
+        })
+        .ok()
+        .flatten()
 }
 
 /// Normalize an infrastructure failure once; callers already carrying the

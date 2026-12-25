@@ -179,7 +179,11 @@
 //! previous executions cannot still run. Prefer
 //! [`DurableEngine::recover_pending_for`] with confirmed-stopped executor ids;
 //! an unfiltered recovery call is not a safe periodic sweep over a live fleet.
-//! The claim CAS chooses between recoverers but does not fence the old body.
+//! The claim CAS chooses between recoverers. On the SQL providers the claim
+//! also takes the run's owner token, so an old body that is still running has
+//! its later checkpoints and its outcome refused; that does not undo the
+//! effects of a step it runs in the meantime, and the in-memory provider has
+//! no token at all. Stopping the old execution first is still the rule.
 //! Resume resets the recovery counter, so it must not overlap an old recovery
 //! claim that could match the reset generation. Stop those claim tasks as part
 //! of the handoff too; later checkpoint conflicts cannot undo duplicate effects.

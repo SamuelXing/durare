@@ -225,6 +225,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- A step that finishes after its workflow was cancelled, resumed or
+  recovered is no longer recorded: its checkpoint is refused with
+  `WorkflowConflict`. The workflow's outcome is unchanged; its step list is
+  one row shorter than before. A run inserted on a queue now has a NULL
+  `owner_xid` until it is dequeued, and every run durare inserts has a
+  `creator_xid`, as in the reference SDKs.
 - Forking onto an id that is already a workflow fails with
   `ErrorCode::WorkflowTargetConflict` and leaves that workflow as it is, on
   every provider. The SQL providers used to return the database's unique
@@ -333,6 +339,16 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- An execution that has lost its run can no longer write for it. On
+  Postgres and SQLite each execution now holds the run's owner token
+  (`workflow_status.owner_xid`), and its step rows and its outcome land only
+  while the row still holds it. Before, when another DBOS SDK recovered and
+  claimed a run durare was executing, or durare recovered a run whose old
+  body was still alive, the old execution kept recording steps and could
+  write the outcome, and a panic in it could park the run under its new
+  owner. It now stops at the first refused write, records nothing, and waits
+  for the outcome the new owner records. `docs/schema.md` lists what is not
+  fenced (#281, second part).
 - A workflow another DBOS SDK is executing has its writes refused once
   durare cancels, resumes, re-enqueues or dead-letters it. Those SDKs fence
   step writes on `workflow_status.owner_xid`, and Python and TypeScript fence

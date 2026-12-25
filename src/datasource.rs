@@ -412,6 +412,7 @@ impl sealed::Backend for PgDataSource {
         .bind(serialization)
         .bind(started_at_ms)
         .bind(chrono::Utc::now().timestamp_millis())
+        .bind(crate::execution::owner_of(workflow_id).as_deref())
         .fetch_one(conn)
         .await?;
         crate::postgres::step_inserted(workflow_id, won)
@@ -603,6 +604,7 @@ impl sealed::Backend for SqliteDataSource {
         .bind(serialization)
         .bind(started_at_ms)
         .bind(chrono::Utc::now().timestamp_millis())
+        .bind(crate::execution::owner_of(workflow_id).as_deref())
         .execute(&mut *conn)
         .await?
         .rows_affected();

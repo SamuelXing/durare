@@ -651,9 +651,14 @@ pub struct DurableContext {
 }
 
 impl DurableContext {
-    pub(crate) fn new(workflow_id: String, runtime: Arc<Runtime>, auth: AuthContext) -> Self {
+    pub(crate) fn new(
+        workflow_id: String,
+        runtime: Arc<Runtime>,
+        auth: AuthContext,
+        owner: Option<crate::provider::OwnerToken>,
+    ) -> Self {
         Self {
-            execution: crate::execution::Execution::new(&workflow_id),
+            execution: crate::execution::Execution::new(&workflow_id, owner),
             workflow_id,
             provider: runtime.provider().clone(),
             runtime,
@@ -680,7 +685,7 @@ impl DurableContext {
     ) -> Self {
         Self {
             verify: Some(verification),
-            ..Self::new(workflow_id, runtime, auth)
+            ..Self::new(workflow_id, runtime, auth, None)
         }
     }
 
@@ -4013,7 +4018,7 @@ mod scope_tests {
 
     #[tokio::test]
     async fn a_latched_failure_precedes_a_poll_body_refusal() {
-        let execution = crate::execution::Execution::new("faulted");
+        let execution = crate::execution::Execution::new("faulted", None);
         execution.record(Error::Db(sqlx::Error::PoolTimedOut));
         execution
             .scope(|| {

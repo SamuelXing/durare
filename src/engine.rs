@@ -2,11 +2,11 @@ use crate::context::{AuthContext, DurableContext};
 use crate::error::{panic_message, Error, ErrorCode, Result};
 use crate::handle::WorkflowHandle;
 use crate::provider::{
-    is_terminal, CancelOptions, DequeueRequest, ForkParams, ListFilter, RecoveryClaim,
-    RecoveryClaimRequest, StateProvider, StepAggregate, StepAggregateQuery, StepInfo,
-    StepListOptions, VersionInfo, WorkflowAggregate, WorkflowAggregateQuery, WorkflowStatus,
-    STATUS_CANCELLED, STATUS_DELAYED, STATUS_ENQUEUED, STATUS_ERROR, STATUS_PENDING,
-    STATUS_SUCCESS,
+    claiming, fresh_owner_token, is_terminal, CancelOptions, DequeueRequest, ForkParams,
+    ListFilter, OwnerToken, RecoveryClaim, RecoveryClaimRequest, StateProvider, StepAggregate,
+    StepAggregateQuery, StepInfo, StepListOptions, VersionInfo, WorkflowAggregate,
+    WorkflowAggregateQuery, WorkflowStatus, STATUS_CANCELLED, STATUS_DELAYED, STATUS_ENQUEUED,
+    STATUS_ERROR, STATUS_PENDING, STATUS_SUCCESS,
 };
 use crate::queue::WorkflowQueue;
 use crate::replay::{History, ReplayReport, Verification};
@@ -1625,8 +1625,10 @@ impl DurableEngine {
         let now = Utc::now();
         let stamp = now.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
         let wf_id = format!("sched-{schedule_name}-trigger-{stamp}");
-        let (canonical, queued, created) = rt.persist_scheduled_run(&schedule, &wf_id, now).await?;
-        Ok(self.handle_for(&rt, canonical, queued, created, handler))
+        let owner = fresh_owner_token();
+        let insert = rt.persist_scheduled_run(&schedule, &wf_id, now);
+        let (canonical, queued, created) = claiming(owner.clone(), insert).await?;
+        Ok(self.handle_for(&rt, canonical, queued, created, handler, owner))
     }
 
     /// Every registered application version, newest first. Versions are recorded
@@ -2158,10 +2160,10 @@ impl DurableEngine {
 
         // A top-level run takes its identity from the options.
         let auth = AuthContext::from_options(&opts);
-        let (canonical, queued, created) = rt
-            .insert_run_with_dedup(&id, name, input_json, &opts, None, &auth)
-            .await?;
-        Ok(self.handle_for(&rt, canonical, queued, created, handler))
+        let owner = fresh_owner_token();
+        let insert = rt.insert_run_with_dedup(&id, name, input_json, &opts, None, &auth);
+        let (canonical, queued, created) = claiming(owner.clone(), insert).await?;
+        Ok(self.handle_for(&rt, canonical, queued, created, handler, owner))
     }
 
     /// The handle for a run this call just persisted: over the task when the
@@ -2182,12 +2184,13 @@ impl DurableEngine {
         queued: bool,
         created: bool,
         handler: WorkflowFn,
+        owner: OwnerToken,
     ) -> WorkflowHandle<O> {
         let id = canonical.id.clone();
         if queued || !created || is_terminal(&canonical.status) {
             return WorkflowHandle::polling(id, self.provider.clone());
         }
-        let join = rt.spawn_owned(canonical, handler);
+        let join = rt.spawn_owned(canonical, handler, owner);
         WorkflowHandle::local(id, self.provider.clone(), join)
     }
 
@@ -2869,8 +2872,10 @@ impl DurableEngine {
     /// scans all owners of the matching application version; do not use it as an
     /// unfiltered sweep of a live fleet. Prefer
     /// [`recover_pending_for`](Self::recover_pending_for) with confirmed-stopped
-    /// executor ids. The ownership CAS arbitrates recovery claimants; it does not
-    /// stop or fence a live original body. `PENDING`, deactivation and a successful
+    /// executor ids. The ownership CAS arbitrates recovery claimants. On the SQL
+    /// providers a claim also takes the run's owner token, which refuses a live
+    /// original body's later checkpoints and outcome but cannot stop it or undo
+    /// what its steps do meanwhile. `PENDING`, deactivation and a successful
     /// return from [`shutdown`](Self::shutdown) do not establish this precondition.
     ///
     /// Returns the number of workflows re-dispatched; their in-flight runs
@@ -3041,17 +3046,16 @@ pub(crate) async fn dispatch_pending_workflows(
         // the rest lose — at most one process dispatches each pending
         // workflow, assuming its old execution stopped. Losing does not prove
         // there is a runner: an earlier claim reply may have been lost.
-        let claim = rt
-            .provider
-            .claim_for_recovery(&RecoveryClaimRequest {
-                workflow_id: &record.id,
-                expected_executor: &record.executor_id,
-                expected_attempts: record.recovery_attempts,
-                new_executor: &rt.executor_id,
-                max_attempts: rt.recovery_cap(&record.name),
-                requeue,
-            })
-            .await?;
+        let owner = fresh_owner_token();
+        let request = RecoveryClaimRequest {
+            workflow_id: &record.id,
+            expected_executor: &record.executor_id,
+            expected_attempts: record.recovery_attempts,
+            new_executor: &rt.executor_id,
+            max_attempts: rt.recovery_cap(&record.name),
+            requeue,
+        };
+        let claim = claiming(owner.clone(), rt.provider.claim_for_recovery(&request)).await?;
         match claim {
             RecoveryClaim::Lost => {
                 tracing::debug!(
@@ -3082,7 +3086,7 @@ pub(crate) async fn dispatch_pending_workflows(
                 let mut claimed = record.clone();
                 claimed.executor_id = rt.executor_id.clone();
                 claimed.recovery_attempts = attempts;
-                rt.spawn_detached(claimed, handler);
+                rt.spawn_detached(claimed, handler, owner);
                 rt.counters
                     .workflows_recovered
                     .fetch_add(1, Ordering::Relaxed);
@@ -3138,11 +3142,14 @@ async fn recover_interrupted_run(
             max_attempts,
             requeue: record.queue_name.is_some(),
         };
+        // A new token for every attempt: a claim whose reply was lost may have
+        // landed, and the run then belongs to a token nobody holds.
+        let owner = fresh_owner_token();
         let claim = tokio::select! {
             biased;
             _ = cancel.cancelled() => return,
             _ = rt.automatic_recovery_stop.cancelled(), if requires_dispatch => return,
-            result = rt.provider.claim_for_recovery(&request) => result,
+            result = claiming(owner.clone(), rt.provider.claim_for_recovery(&request)) => result,
         };
         match claim {
             Ok(RecoveryClaim::Requeued) => {
@@ -3162,7 +3169,7 @@ async fn recover_interrupted_run(
                     .fetch_add(1, Ordering::Relaxed);
                 record.executor_id = rt.executor_id.clone();
                 record.recovery_attempts = attempts;
-                rt.spawn_detached(record, handler);
+                rt.spawn_detached(record, handler, owner);
                 return;
             }
             Ok(RecoveryClaim::Parked { attempts }) => {
@@ -3410,16 +3417,27 @@ impl Runtime {
         self: &Arc<Self>,
         record: WorkflowStatus,
         handler: WorkflowFn,
+        owner: OwnerToken,
     ) -> JoinHandle<Result<Value>> {
         let span = self.workflow_span(&record);
-        self.tasks
-            .spawn(run_to_completion(self.clone(), handler, record, span))
+        self.tasks.spawn(run_to_completion(
+            self.clone(),
+            handler,
+            record,
+            owner,
+            span,
+        ))
     }
 
     /// Detached runs use exactly the same execution and recovery owner as local
     /// handles. Dropping the handle does not remove them from the task tracker.
-    fn spawn_detached(self: &Arc<Self>, record: WorkflowStatus, handler: WorkflowFn) {
-        drop(self.spawn_owned(record, handler));
+    fn spawn_detached(
+        self: &Arc<Self>,
+        record: WorkflowStatus,
+        handler: WorkflowFn,
+        owner: OwnerToken,
+    ) {
+        drop(self.spawn_owned(record, handler, owner));
     }
 
     /// Persist one scheduled tick at `instant` under the deterministic
@@ -3493,12 +3511,13 @@ impl Runtime {
         canonical: WorkflowStatus,
         queued: bool,
         created: bool,
+        owner: OwnerToken,
     ) {
         if queued || !created || is_terminal(&canonical.status) {
             return;
         }
         if let Some(handler) = self.workflows.get(&schedule.workflow_name).cloned() {
-            self.spawn_detached(canonical, handler);
+            self.spawn_detached(canonical, handler, owner);
         }
     }
 
@@ -3596,14 +3615,16 @@ impl Runtime {
             .cloned();
         let (row, queued) =
             self.build_run(child_id, name, input_json, &opts, Some(parent_id), &auth)?;
-        let atomic = self
-            .provider
-            .insert_child_workflow(
-                row.clone(),
-                parent_id,
-                seq,
-                opts.dedup_policy == DeduplicationPolicy::ReturnExisting,
-            )
+        // The child's own token. The parent's, which the same call checks
+        // before it inserts the child, is the calling execution's.
+        let owner = fresh_owner_token();
+        let insert = self.provider.insert_child_workflow(
+            row.clone(),
+            parent_id,
+            seq,
+            opts.dedup_policy == DeduplicationPolicy::ReturnExisting,
+        );
+        let atomic = claiming(owner.clone(), insert)
             .await
             .map_err(crate::execution::observation_error)?;
         let needs_checkpoint = atomic.is_none();
@@ -3618,9 +3639,7 @@ impl Runtime {
                         "provider must implement atomic child deduplication",
                     )));
                 }
-                let run = self
-                    .provider
-                    .insert_workflow_status(row)
+                let run = claiming(owner.clone(), self.provider.insert_workflow_status(row))
                     .await
                     .map_err(crate::execution::observation_error)?;
                 check_workflow_target(&run.0, name, &opts)?;
@@ -3629,7 +3648,8 @@ impl Runtime {
         };
         let id = canonical.id.clone();
         if created && !queued && !is_terminal(&canonical.status) {
-            self.spawn_detached(canonical, handler.expect("inline child has a handler"));
+            let handler = handler.expect("inline child has a handler");
+            self.spawn_detached(canonical, handler, owner);
         }
         if needs_checkpoint {
             self.provider
@@ -3869,7 +3889,9 @@ async fn queue_dispatch_loop(
                     .as_ref()
                     .map(|r| r.period.as_millis() as i64),
             };
-            match provider.dequeue_workflows(&req).await {
+            // One token for the poll, as the reference SDKs mint it.
+            let owner = fresh_owner_token();
+            match claiming(owner.clone(), provider.dequeue_workflows(&req)).await {
                 Ok(claimed) => {
                     for wf in claimed {
                         let Some(handler) = rt
@@ -3896,8 +3918,9 @@ async fn queue_dispatch_loop(
                         let run_rt = rt.clone();
                         let local_guard = RunningGuard(counter.clone());
                         let span = rt.workflow_span(&wf);
+                        let owner = owner.clone();
                         rt.tasks.spawn(async move {
-                            let _ = run_to_completion(run_rt, handler, wf, span).await;
+                            let _ = run_to_completion(run_rt, handler, wf, owner, span).await;
                             drop(local_guard);
                         });
                     }
@@ -3959,6 +3982,7 @@ fn run_to_completion(
     rt: Arc<Runtime>,
     handler: WorkflowFn,
     record: WorkflowStatus,
+    owner: OwnerToken,
     span: tracing::Span,
 ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send>> {
     // Boxing breaks the spawn/recovery future-type cycle. The stored record
@@ -4000,7 +4024,7 @@ fn run_to_completion(
         },
         None => None,
     };
-    let ctx = DurableContext::new(id.clone(), rt.clone(), auth);
+    let ctx = DurableContext::new(id.clone(), rt.clone(), auth, Some(owner));
     // Catch a panic in the workflow body so it can't unwind past the status
     // write below — which would strand the row PENDING with observers waiting
     // forever (finding F1). Steps catch their own panics (subject to retry);
@@ -4028,8 +4052,11 @@ fn run_to_completion(
             match tokio::time::timeout(Duration::from_millis(remaining), run).await {
                 Ok(caught) => caught,
                 Err(_elapsed) => {
+                    if execution.superseded() {
+                        return adopt_recorded_outcome(&provider, &id, &recorder).await;
+                    }
                     execution.check()?;
-                    let landed = write_terminal_status(&provider, &id, STATUS_CANCELLED, None, Some("deadline exceeded")).await?;
+                    let landed = write_terminal_status(&provider, &execution, &id, STATUS_CANCELLED, None, Some("deadline exceeded")).await?;
                     if !landed {
                         // The row completed (or was moved) before the deadline
                         // write landed; the recorded outcome wins.
@@ -4057,15 +4084,24 @@ fn run_to_completion(
             tracing::error!(id = %id, panic = %msg, "workflow panicked; parking without automatic body retries");
             // No `dbos.workflow.status`: the row keeps its non-terminal state.
             recorder.record("otel.status_code", "ERROR");
+            // A body that panicked on a refused write has no run to park.
+            if execution.superseded() {
+                return adopt_recorded_outcome(&provider, &id, &recorder).await;
+            }
             execution.check()?;
             return Err(crate::execution::recovery_error(Error::app(format!("workflow panicked: {msg}"))));
         }
     };
 
+    // Whatever a superseded body returned, the run's outcome is its new
+    // owner's to record.
+    if execution.superseded() {
+        return adopt_recorded_outcome(&provider, &id, &recorder).await;
+    }
     execution.check()?;
     match result {
         Ok(output) => {
-            let landed = write_terminal_status(&provider, &id, STATUS_SUCCESS, Some(&output), None).await?;
+            let landed = write_terminal_status(&provider, &execution, &id, STATUS_SUCCESS, Some(&output), None).await?;
             if !landed {
                 return adopt_recorded_outcome(&provider, &id, &recorder).await;
             }
@@ -4083,7 +4119,7 @@ fn run_to_completion(
         Err(e) if e.is_cancellation_for(&id) => {
             // The workflow stopped because it was cancelled; reflect that
             // terminal state rather than ERROR.
-            let landed = write_terminal_status(&provider, &id, STATUS_CANCELLED, None, Some("cancelled")).await?;
+            let landed = write_terminal_status(&provider, &execution, &id, STATUS_CANCELLED, None, Some("cancelled")).await?;
             if !landed {
                 return adopt_recorded_outcome(&provider, &id, &recorder).await;
             }
@@ -4096,7 +4132,7 @@ fn run_to_completion(
             // or recovered execution will read, rather than the live error.
             let stored = crate::serialize::encode_error(&provider.serializer(), &e)
                 .map_err(crate::execution::recovery_error)?;
-            let landed = write_terminal_status(&provider, &id, STATUS_ERROR, None, Some(&stored)).await?;
+            let landed = write_terminal_status(&provider, &execution, &id, STATUS_ERROR, None, Some(&stored)).await?;
             if !landed {
                 return adopt_recorded_outcome(&provider, &id, &recorder).await;
             }
@@ -4141,15 +4177,19 @@ fn run_to_completion(
     })
 }
 
+/// Write `execution`'s outcome for its run. Made inside the execution's
+/// scope, so a provider that fences on the owner token refuses the write once
+/// the run has been taken from it.
 async fn write_terminal_status(
     provider: &Arc<dyn StateProvider>,
+    execution: &crate::execution::Execution,
     id: &str,
     status: &str,
     output: Option<&Value>,
     error: Option<&str>,
 ) -> Result<bool> {
-    match provider
-        .set_workflow_status(id, status, output, error)
+    match execution
+        .scope(|| provider.set_workflow_status(id, status, output, error))
         .await
     {
         Ok(landed) => Ok(landed),
@@ -4282,8 +4322,10 @@ async fn backfill_ticks(
     let cron = parse_cron(&schedule.schedule)?;
     let mut ids = Vec::new();
     for instant in cron_ticks_between(&cron, schedule.cron_timezone.as_deref(), start, end) {
-        let (canonical, queued, created, id) = rt.persist_scheduled_tick(schedule, instant).await?;
-        rt.launch_scheduled_tick(schedule, canonical, queued, created);
+        let owner = fresh_owner_token();
+        let tick = rt.persist_scheduled_tick(schedule, instant);
+        let (canonical, queued, created, id) = claiming(owner.clone(), tick).await?;
+        rt.launch_scheduled_tick(schedule, canonical, queued, created, owner);
         ids.push(id);
     }
     Ok(ids)
@@ -4466,7 +4508,8 @@ async fn schedule_fire_loop(
             return;
         }
 
-        match rt.persist_scheduled_tick(&schedule, next).await {
+        let owner = fresh_owner_token();
+        match claiming(owner.clone(), rt.persist_scheduled_tick(&schedule, next)).await {
             Ok((canonical, queued, created, _)) => {
                 // Test hook: simulate an abrupt failure of the scheduling
                 // process right after the tick is persisted but before it runs
@@ -4475,7 +4518,7 @@ async fn schedule_fire_loop(
                 // armed via the `fail` registry. See `tests/schedule_failpoint.rs`.
                 fail::fail_point!("schedule_tick_after_persist", |_| {});
 
-                rt.launch_scheduled_tick(&schedule, canonical, queued, created);
+                rt.launch_scheduled_tick(&schedule, canonical, queued, created, owner);
             }
             Err(e) => {
                 tracing::warn!(
