@@ -174,3 +174,134 @@ async fn pg_a_taken_run_refuses_its_old_execution() -> Result<()> {
     common::drop_hermetic_pg_db(&admin, &name).await;
     result
 }
+
+/// Whether some session of this database is waiting on a lock, polled for up
+/// to two seconds.
+#[cfg(feature = "postgres")]
+async fn a_session_waits(pool: &sqlx::PgPool) -> bool {
+    for _ in 0..200 {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+             WHERE datname = current_database() AND wait_event_type = 'Lock')",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("read lock waits");
+        if waiting {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    false
+}
+
+/// A step write holds its run's row so that a hand-off cannot slip between
+/// its check and its insert, but not so that the steps one workflow writes at
+/// once queue behind each other.
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn pg_a_step_write_waits_for_a_hand_off_and_not_for_another_step() -> Result<()> {
+    let Ok(base) = std::env::var("DATABASE_URL") else {
+        return Ok(());
+    };
+    let (admin, url, name) = common::hermetic_pg_db(&base, "owner_locks").await;
+    let result = async {
+        let db = Arc::new(durare::PostgresProvider::connect(&url).await?);
+        common::seed_pending(db.as_ref(), &["w"]).await?;
+        let pool = common::pg_raw_pool(&url).await;
+        let record = |seq| {
+            let db = db.clone();
+            async move {
+                db.record_step_result("w", seq, "step", serde_json::json!(seq), None, None, None)
+                    .await
+            }
+        };
+
+        // Another step of the same workflow, still in its transaction, holds
+        // the lock a step insert takes. A second step does not wait for it.
+        let mut other_step = pool.begin().await?;
+        sqlx::query("SELECT 1 FROM workflow_status WHERE workflow_uuid = 'w' FOR SHARE")
+            .execute(&mut *other_step)
+            .await?;
+        tokio::time::timeout(Duration::from_secs(5), record(0))
+            .await
+            .expect("a step does not wait for another step of its workflow")?;
+        other_step.commit().await?;
+
+        // A hand-off that has not committed yet. A step write waits for it,
+        // so it sees the hand-off's token and not the one from before.
+        let mut hand_off = pool.begin().await?;
+        sqlx::query("UPDATE workflow_status SET owner_xid = NULL WHERE workflow_uuid = 'w'")
+            .execute(&mut *hand_off)
+            .await?;
+        let writing = tokio::spawn(record(1));
+        assert!(a_session_waits(&pool).await, "the step write waits");
+        assert!(!writing.is_finished());
+        hand_off.commit().await?;
+        tokio::time::timeout(Duration::from_secs(5), writing)
+            .await
+            .expect("the step write goes on once the hand-off commits")
+            .expect("joined")?;
+        pool.close().await;
+        Ok(())
+    }
+    .await;
+    common::drop_hermetic_pg_db(&admin, &name).await;
+    result
+}
+
+/// A step that changes another run holds its own run's row first, so it can
+/// meet a writer holding the two the other way round. The database rolls one
+/// of them back; the step is made again and lands.
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn pg_a_step_rolled_back_by_a_deadlock_is_made_again() -> Result<()> {
+    use durare::{CancelOptions, ManagementCall, STATUS_CANCELLED};
+    let Ok(base) = std::env::var("DATABASE_URL") else {
+        return Ok(());
+    };
+    let (admin, url, name) = common::hermetic_pg_db(&base, "owner_deadlock").await;
+    let result = async {
+        let db = Arc::new(durare::PostgresProvider::connect(&url).await?);
+        common::seed_pending(db.as_ref(), &["a", "b"]).await?;
+        let pool = common::pg_raw_pool(&url).await;
+
+        // The rival holds `b`.
+        let mut rival = pool.begin().await?;
+        sqlx::query("SELECT 1 FROM workflow_status WHERE workflow_uuid = 'b' FOR UPDATE")
+            .execute(&mut *rival)
+            .await?;
+        // The step holds `a` and waits for `b`.
+        let step = {
+            let db = db.clone();
+            tokio::spawn(async move {
+                let cancel_b = ManagementCall::Cancel {
+                    ids: vec!["b".to_owned()],
+                    options: CancelOptions::default(),
+                };
+                db.manage_from_workflow("a", 0, "DBOS.cancelWorkflow", &cancel_b)
+                    .await
+            })
+        };
+        assert!(a_session_waits(&pool).await, "the step waits for `b`");
+        // The rival now asks for `a`: a cycle. The step has waited longer, so
+        // it is the one rolled back. The rival then gets `a` and commits, and
+        // the step's second attempt finds both rows free.
+        sqlx::query("UPDATE workflow_status SET updated_at = updated_at WHERE workflow_uuid = 'a'")
+            .execute(&mut *rival)
+            .await?;
+        rival.commit().await?;
+        tokio::time::timeout(Duration::from_secs(20), step)
+            .await
+            .expect("the step finishes")
+            .expect("joined")?;
+        let cancelled = db.get_workflow_status("b").await?.expect("b");
+        assert_eq!(cancelled.status, STATUS_CANCELLED);
+        assert!(db.get_step_result("a", 0).await?.is_some());
+        pool.close().await;
+        Ok(())
+    }
+    .await;
+    common::drop_hermetic_pg_db(&admin, &name).await;
+    result
+}
